@@ -1,0 +1,29 @@
+load("//bazel:api.bzl", "modular_py_binary", "requirement")
+
+package(default_visibility = ["//visibility:private"])
+
+# Takes the path of a .mojoc built with `mojo precompile --bitcode-libs=...`;
+# see README.md.
+modular_py_binary(
+    name = "run_ripple_op",
+    srcs = ["run_ripple_op.py"],
+    ignore_extra_deps = [
+        "//max/python/max/_interpreter_ops",
+        "//max/python/max/engine",
+        "//max/python/max/graph",
+    ],
+    mojo_deps = [
+        "//max:extensibility",
+        "//max:layout",
+        "@mojo//:std",
+    ],
+    deps = [
+        "//max/python/max:tensor",
+        "//max/python/max/_interpreter_ops",
+        "//max/python/max/driver",
+        "//max/python/max/dtype",
+        "//max/python/max/engine",
+        "//max/python/max/graph",
+        requirement("numpy"),
+    ],
+)
