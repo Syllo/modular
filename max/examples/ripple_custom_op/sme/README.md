@@ -13,19 +13,21 @@ On an x86_64 host, the aarch64 Python and MAX nightly run under `qemu-aarch64`
 user mode, with SME at a 512-bit streaming vector length, the length the
 kernel assumes.
 
-| Path                      | Content                                                               |
-|---------------------------|-----------------------------------------------------------------------|
-| `c/ripple_sme_linear.cpp` | Packs row-major operands into the kernel's layout and calls it        |
-| `build_sme.sh`            | Cross-compiles the kernel and wrapper into `build/libripple_sme.so`   |
-| `kernels/`                | Custom op `ripple_sme_linear`, loads the library with `OwnedDLHandle` |
-| `mlp_graph.py`            | Builds and runs the graph, checks it against numpy                    |
-| `mnist_train.py`          | Trains an MNIST MLP with numpy on the host                            |
-| `mnist_graph.py`          | Runs that MLP with every layer on SME, reports test accuracy          |
-| `bench_mnist.py`          | Times the MLP with SME custom ops against MAX's own matmul            |
-| `c/sme_units_bench.cpp`   | Kernel-only benchmark, one pinned thread per core, counts SME units   |
-| `FINDINGS.md`             | Findings, measurements, and how to reproduce them                     |
-| `setup_qemu_env.sh`       | Creates an aarch64 venv with the MAX nightly                          |
-| `run_qemu.sh`             | Runs the venv's Python under QEMU with SME VL = 512 bits              |
+| Path                      | Content                                                                 |
+|---------------------------|-------------------------------------------------------------------------|
+| `c/ripple_sme_linear.cpp` | Packs row-major operands into the kernel's layout and calls it          |
+| `build_sme.sh`            | Cross-compiles the kernel and wrapper into `build/libripple_sme.so`     |
+| `kernels/`                | Custom op `ripple_sme_linear`, loads the library with `OwnedDLHandle`   |
+| `mlp_graph.py`            | Builds and runs the graph, checks it against numpy                      |
+| `mnist_train.py`          | Trains an MNIST MLP with numpy on the host                              |
+| `mnist_graph.py`          | Runs that MLP with every layer on SME, reports test accuracy            |
+| `bench_mnist.py`          | Times the MLP with SME custom ops against MAX's own matmul              |
+| `c/sme_units_bench.cpp`   | Kernel-only benchmark, one pinned thread per core, counts SME units     |
+| `c/sme_layers_bench.cpp`  | Kernel-only benchmark on the MLP's layer shapes, one thread per cluster |
+| `c/ripple_pack_lhs.c`     | Ripple version of the activation packer                                 |
+| `FINDINGS.md`             | Findings, measurements, and how to reproduce them                       |
+| `setup_qemu_env.sh`       | Creates an aarch64 venv with the MAX nightly                            |
+| `run_qemu.sh`             | Runs the venv's Python under QEMU with SME VL = 512 bits                |
 
 See `FINDINGS.md` for results on SME hardware.
 

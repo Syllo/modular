@@ -24,6 +24,14 @@ All graphs use the same weights and inputs; only the linear layers differ:
   max_const: MAX's `x @ w + b` with constant weights, which MAX can prepack.
   sme_mt<W>: sme_const with ripple_sme_linear_packed_mt on W worker tasks,
              for each W in the comma-separated BENCH_WORKERS variable.
+  sme_pin<S>: sme_const with ripple_sme_linear_packed_pinned: one task per
+             CPU cluster, pinned to it; cluster 0 takes share S of the work,
+             for each S in the comma-separated BENCH_PIN_SHARES variable.
+  sme_2p_<I><T>: sme_const in two ops per layer: ripple_sme_pack_lhs packs
+             the activations with packer I (scalar or ripple) on T tasks,
+             then ripple_sme_matmul_prepacked_pinned runs one pinned task per
+             cluster with share0 0.18. BENCH_TWO_PHASE lists I:T pairs,
+             comma-separated, e.g. scalar:18,ripple:18.
 Run it natively on SME hardware; timings under QEMU mean nothing.
 """
 
@@ -81,6 +89,10 @@ class MaxMlp(nn.Module):
 
 
 FLT_MAX = float(np.finfo(np.float32).max)
+# Cluster 0's share of the SME work in two-phase variants; its SME unit is
+# about 0.18 of the total on the CPU we tested.
+TWO_PHASE_SHARE0 = 0.18
+PACKERS = {"scalar": 0, "ripple": 1}
 
 
 def packed_size(n: int, k: int) -> int:
@@ -95,11 +107,15 @@ class ConstMlp(nn.Module):
         weights: dict[str, np.ndarray],
         sme: bool,
         workers: int | None = None,
+        pin_share: float | None = None,
+        two_phase: tuple[int, int] | None = None,
     ) -> None:
         super().__init__()
         self.weights = weights
         self.sme = sme
         self.workers = workers
+        self.pin_share = pin_share
+        self.two_phase = two_phase
 
     def __call__(self, x: TensorValue) -> TensorValue:
         cpu = DeviceRef.CPU()
@@ -119,6 +135,33 @@ class ConstMlp(nn.Module):
                 values=[w, b],
                 out_types=[TensorType(DType.float32, [packed_size(n, k)], cpu)],
             )[0].tensor
+            clamp = {
+                "clamp_min": 0.0 if relu else -FLT_MAX,
+                "clamp_max": FLT_MAX,
+            }
+            if self.two_phase is not None:
+                impl, tasks = self.two_phase
+                lhs = ops.custom(
+                    name="ripple_sme_pack_lhs",
+                    device=cpu,
+                    values=[x],
+                    out_types=[
+                        TensorType(
+                            DType.float32,
+                            [(x.shape[0] + 31) // 32 * 32, k],
+                            cpu,
+                        )
+                    ],
+                    parameters={"impl": impl, "tasks": tasks},
+                )[0].tensor
+                x = ops.custom(
+                    name="ripple_sme_matmul_prepacked_pinned",
+                    device=cpu,
+                    values=[lhs, packed],
+                    out_types=[TensorType(DType.float32, [x.shape[0], n], cpu)],
+                    parameters={**clamp, "share0": TWO_PHASE_SHARE0},
+                )[0].tensor
+                continue
             params: dict[str, bool | int | float | str | DType] = {
                 "clamp_min": 0.0 if relu else -FLT_MAX,
                 "clamp_max": FLT_MAX,
@@ -127,6 +170,9 @@ class ConstMlp(nn.Module):
             if self.workers is not None:
                 name += "_mt"
                 params["workers"] = self.workers
+            elif self.pin_share is not None:
+                name += "_pinned"
+                params["share0"] = self.pin_share
             x = ops.custom(
                 name=name,
                 device=cpu,
@@ -202,6 +248,25 @@ def main() -> None:
             session,
             f"sme_mt{w}",
             ConstMlp(weights, sme=True, workers=w),
+            weights,
+        )
+    shares = os.environ.get("BENCH_PIN_SHARES", "")
+    for share in (float(v) for v in shares.split(",") if v):
+        models[f"sme_pin{share:g}"] = load(
+            session,
+            f"sme_pin{share:g}",
+            ConstMlp(weights, sme=True, pin_share=share),
+            weights,
+        )
+    for pair in os.environ.get("BENCH_TWO_PHASE", "").split(","):
+        if not pair:
+            continue
+        impl, tasks = pair.split(":")
+        name = f"sme_2p_{impl}{tasks}"
+        models[name] = load(
+            session,
+            name,
+            ConstMlp(weights, sme=True, two_phase=(PACKERS[impl], int(tasks))),
             weights,
         )
     print(

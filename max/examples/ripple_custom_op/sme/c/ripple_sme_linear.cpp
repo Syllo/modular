@@ -10,8 +10,13 @@
 // Padding rows and columns are zero.
 
 #include <arm_sme.h>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <pthread.h>
+#include <sched.h>
+#include <vector>
 
 #include "ripple_matmul_f32_f32p_f32p_sme_mopa.h"
 
@@ -102,5 +107,123 @@ extern "C" int ripple_sme_linear(float *out, const float *x, const float *w,
   const int rc =
       ripple_sme_linear_packed(out, x, rhs, M, N, K, clamp_min, clamp_max);
   std::free(rhs);
+  return rc;
+}
+
+namespace {
+// CPU sets of the clusters, ordered by cluster_id, read once from sysfs.
+// Cores in a cluster share one SME unit on the CPUs we tested.
+const std::vector<cpu_set_t> &cluster_cpu_sets() {
+  static const std::vector<cpu_set_t> sets = [] {
+    std::map<int, cpu_set_t> by_id;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+      char path[96];
+      std::snprintf(path, sizeof(path),
+                    "/sys/devices/system/cpu/cpu%d/topology/cluster_id", cpu);
+      FILE *f = std::fopen(path, "r");
+      if (!f)
+        break;
+      int id = 0;
+      if (std::fscanf(f, "%d", &id) == 1) {
+        cpu_set_t &set = by_id.try_emplace(id).first->second;
+        CPU_SET(cpu, &set);
+      }
+      std::fclose(f);
+    }
+    std::vector<cpu_set_t> result;
+    for (auto &entry : by_id)
+      result.push_back(entry.second);
+    return result;
+  }();
+  return sets;
+}
+} // namespace
+
+extern "C" size_t ripple_sme_num_clusters() {
+  return cluster_cpu_sets().size();
+}
+
+// ripple_sme_linear_packed_ld on a core of `cluster`: pins the calling thread
+// to that cluster's cores for the call, then restores its affinity. Returns 3
+// if the cluster doesn't exist or the thread can't be pinned.
+extern "C" int ripple_sme_linear_packed_ld_on_cluster(
+    size_t cluster, float *out, size_t ldo, const float *x,
+    const float *rhs_packed, size_t M, size_t N, size_t K, float clamp_min,
+    float clamp_max) {
+  const std::vector<cpu_set_t> &sets = cluster_cpu_sets();
+  if (cluster >= sets.size())
+    return 3;
+  pthread_t self = pthread_self();
+  cpu_set_t saved;
+  if (pthread_getaffinity_np(self, sizeof(saved), &saved) != 0 ||
+      pthread_setaffinity_np(self, sizeof(cpu_set_t), &sets[cluster]) != 0)
+    return 3;
+  const int rc = ripple_sme_linear_packed_ld(out, ldo, x, rhs_packed, M, N, K,
+                                             clamp_min, clamp_max);
+  pthread_setaffinity_np(self, sizeof(saved), &saved);
+  return rc;
+}
+
+// Activation packing for the two-phase path: the graph runs a pack op, then
+// a matmul op on the packed activations (see ripple_sme_ops.mojo).
+
+extern "C" size_t ripple_sme_pack_lhs_size(size_t M, size_t K) {
+  return round_up(M) * K;
+}
+
+// Scalar version: packs panels [panel_begin, panel_end) of x [M, K] into
+// 32-row panels, with zeros for padding rows.
+extern "C" void ripple_sme_pack_lhs_scalar(float *dst, const float *x,
+                                           size_t M, size_t K,
+                                           size_t panel_begin,
+                                           size_t panel_end) {
+  for (size_t p = panel_begin; p < panel_end; ++p) {
+    float *panel = dst + p * kBlock * K;
+    for (size_t i = 0; i < kBlock; ++i) {
+      const size_t m = p * kBlock + i;
+      if (m < M) {
+        for (size_t k = 0; k < K; ++k)
+          panel[k * kBlock + i] = x[m * K + k];
+      } else {
+        for (size_t k = 0; k < K; ++k)
+          panel[k * kBlock + i] = 0.0f;
+      }
+    }
+  }
+}
+
+// out = clamp(lhs @ rhs) on already packed operands, M rows starting at the
+// panel `lhs_packed` points to; `out` rows are `ldo` floats apart.
+extern "C" int ripple_sme_matmul_prepacked_ld(float *out, size_t ldo,
+                                              const float *lhs_packed,
+                                              const float *rhs_packed,
+                                              size_t M, size_t N, size_t K,
+                                              float clamp_min,
+                                              float clamp_max) {
+  if (!streaming_vector_length_ok())
+    return 1;
+  ripple_matmul_f32_f32p_f32p_sme_mopa(M, N, K, lhs_packed, rhs_packed, out,
+                                       /*dst_stride_row=*/ldo * sizeof(float),
+                                       /*dst_stride_col=*/sizeof(float),
+                                       clamp_min, clamp_max);
+  return 0;
+}
+
+// ripple_sme_matmul_prepacked_ld pinned to `cluster` for the call.
+extern "C" int ripple_sme_matmul_prepacked_ld_on_cluster(
+    size_t cluster, float *out, size_t ldo, const float *lhs_packed,
+    const float *rhs_packed, size_t M, size_t N, size_t K, float clamp_min,
+    float clamp_max) {
+  const std::vector<cpu_set_t> &sets = cluster_cpu_sets();
+  if (cluster >= sets.size())
+    return 3;
+  pthread_t self = pthread_self();
+  cpu_set_t saved;
+  if (pthread_getaffinity_np(self, sizeof(saved), &saved) != 0 ||
+      pthread_setaffinity_np(self, sizeof(cpu_set_t), &sets[cluster]) != 0)
+    return 3;
+  const int rc = ripple_sme_matmul_prepacked_ld(
+      out, ldo, lhs_packed, rhs_packed, M, N, K, clamp_min, clamp_max);
+  pthread_setaffinity_np(self, sizeof(saved), &saved);
   return rc;
 }
