@@ -21,8 +21,13 @@ kernel assumes.
 | `mlp_graph.py`            | Builds and runs the graph, checks it against numpy                    |
 | `mnist_train.py`          | Trains an MNIST MLP with numpy on the host                            |
 | `mnist_graph.py`          | Runs that MLP with every layer on SME, reports test accuracy          |
+| `bench_mnist.py`          | Times the MLP with SME custom ops against MAX's own matmul            |
+| `c/sme_units_bench.cpp`   | Kernel-only benchmark, one pinned thread per core, counts SME units   |
+| `FINDINGS.md`             | Findings, measurements, and how to reproduce them                     |
 | `setup_qemu_env.sh`       | Creates an aarch64 venv with the MAX nightly                          |
 | `run_qemu.sh`             | Runs the venv's Python under QEMU with SME VL = 512 bits              |
+
+See `FINDINGS.md` for results on SME hardware.
 
 ## Requirements
 
