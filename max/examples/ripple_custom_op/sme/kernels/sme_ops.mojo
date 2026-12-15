@@ -23,7 +23,7 @@ from extensibility import Input, Output, Tensor, TileTensorable
 
 
 # out = clamp(x @ w + bias, clamp_min, clamp_max), computed by the Ripple SME
-# matmul in libripple_sme.so (see ../c/ripple_sme_linear.cpp). The library is
+# matmul in libripple_sme.so (see ../c/sme_f32_wrapper.cpp). The library is
 # loaded at run time from RIPPLE_SME_SO, because the MAX nightly doesn't link
 # a package's embedded bitcode into CPU kernels yet.
 @extensibility.register("ripple_sme_linear")
@@ -623,5 +623,276 @@ struct RippleSmeMatmulPrepackedPinned:
             if codes[i] != 0:
                 raise Error(
                     "ripple_sme_matmul_prepacked_pinned: kernel failed, code ",
+                    codes[i],
+                )
+
+
+# ===----------------------------------------------------------------------=== #
+# int8 path, around ripple_matmul_i8_i8p_i8p_sme_mopa (../c/sme_i8_wrapper.cpp).
+# ===----------------------------------------------------------------------=== #
+
+
+# C signatures of ripple_sme_quant_pack_lhs and ripple_sme_i8_pack_lhs.
+comptime QuantPackLhsFn = def(
+    Int, Int, Int, Int, Float32, Int32, Int, Int
+) thin abi(.c) -> None
+comptime I8PackLhsFn = def(Int, Int, Int, Int, Int, Int) thin abi(.c) -> None
+
+
+# packed [(M + 31) // 32 * 32, K] int8 = x [M, K] float32 quantized to
+# round(x * inv_scale) + zero_point and packed into 32-row panels, split
+# over `tasks` tasks.
+@extensibility.register("ripple_sme_quant_pack_lhs")
+struct RippleSmeQuantPackLhs:
+    @staticmethod
+    def execute[
+        inv_scale: Float32,
+        zero_point: Int,
+        tasks: Int,
+    ](
+        packed: Some[Output & Tensor],
+        x: Some[Input & Tensor],
+        ctx: DeviceContext,
+    ) raises:
+        comptime assert conforms_to(type_of(packed), TileTensorable)
+        comptime assert conforms_to(type_of(x), TileTensorable)
+        comptime assert ctx.target.is_cpu(), "the packer is host-only"
+        comptime assert tasks >= 1, "tasks must be at least 1"
+        var packed_tile = packed.to_tile_tensor[.int8]()
+        var x_tile = x.to_tile_tensor[.float32]().as_imm()
+        var m = Int(x_tile.dim[0]())
+        var k = Int(x_tile.dim[1]())
+
+        var lib = OwnedDLHandle(path=getenv("RIPPLE_SME_SO"))
+        var size = lib.get_function[Int]("ripple_sme_i8_pack_lhs_size")(m, k)
+        if Int(packed_tile.num_elements()) != size:
+            raise Error("ripple_sme_quant_pack_lhs: shape mismatch")
+        var pack = lib.borrow().get_function[QuantPackLhsFn](
+            "ripple_sme_quant_pack_lhs"
+        )
+        var dst_addr = Int(packed_tile.unsafe_ptr())
+        var x_addr = Int(x_tile.unsafe_ptr())
+        var panels = ceildiv(m, 32)
+        var n_tasks = min(tasks, panels)
+
+        def task(
+            t: Int,
+        ) {
+            var pack,
+            var dst_addr,
+            var x_addr,
+            var m,
+            var k,
+            var panels,
+            var n_tasks,
+            imm,
+        }:
+            var first = t * panels // n_tasks
+            var last = (t + 1) * panels // n_tasks
+            if last > first:
+                pack(
+                    dst_addr,
+                    x_addr,
+                    m,
+                    k,
+                    inv_scale,
+                    Int32(zero_point),
+                    first,
+                    last,
+                )
+
+        sync_parallelize(task, n_tasks)
+        _ = lib^
+
+
+# packed [(M + 31) // 32 * 32, K] int8 = x [M, K] int8 packed into 32-row
+# panels, split over `tasks` tasks.
+@extensibility.register("ripple_sme_i8_pack_lhs")
+struct RippleSmeI8PackLhs:
+    @staticmethod
+    def execute[
+        tasks: Int,
+    ](
+        packed: Some[Output & Tensor],
+        x: Some[Input & Tensor],
+        ctx: DeviceContext,
+    ) raises:
+        comptime assert conforms_to(type_of(packed), TileTensorable)
+        comptime assert conforms_to(type_of(x), TileTensorable)
+        comptime assert ctx.target.is_cpu(), "the packer is host-only"
+        comptime assert tasks >= 1, "tasks must be at least 1"
+        var packed_tile = packed.to_tile_tensor[.int8]()
+        var x_tile = x.to_tile_tensor[.int8]().as_imm()
+        var m = Int(x_tile.dim[0]())
+        var k = Int(x_tile.dim[1]())
+
+        var lib = OwnedDLHandle(path=getenv("RIPPLE_SME_SO"))
+        var size = lib.get_function[Int]("ripple_sme_i8_pack_lhs_size")(m, k)
+        if Int(packed_tile.num_elements()) != size:
+            raise Error("ripple_sme_i8_pack_lhs: shape mismatch")
+        var pack = lib.borrow().get_function[I8PackLhsFn](
+            "ripple_sme_i8_pack_lhs"
+        )
+        var dst_addr = Int(packed_tile.unsafe_ptr())
+        var x_addr = Int(x_tile.unsafe_ptr())
+        var panels = ceildiv(m, 32)
+        var n_tasks = min(tasks, panels)
+
+        def task(
+            t: Int,
+        ) {
+            var pack,
+            var dst_addr,
+            var x_addr,
+            var m,
+            var k,
+            var panels,
+            var n_tasks,
+            imm,
+        }:
+            var first = t * panels // n_tasks
+            var last = (t + 1) * panels // n_tasks
+            if last > first:
+                pack(dst_addr, x_addr, m, k, first, last)
+
+        sync_parallelize(task, n_tasks)
+        _ = lib^
+
+
+# C signature of ripple_sme_i8_matmul_on_cluster.
+comptime I8MatmulOnClusterFn = def(
+    Int, Int, Int, Int, Int, Int, Int, Int, Int32, Int32, Int32
+) thin abi(.c) -> Int32
+
+
+# out [M, N] int8 = requantized lhs @ rhs, from activations packed by one of
+# the int8 pack ops and weights packed offline (mnist_int8.py pack_rhs). One
+# task per CPU cluster, pinned to it; cluster 0 takes `share0` of the work.
+@extensibility.register("ripple_sme_i8_matmul_pinned")
+struct RippleSmeI8MatmulPinned:
+    @staticmethod
+    def execute[
+        clamp_min: Int,
+        clamp_max: Int,
+        zero_point: Int,
+        share0: Float32,
+    ](
+        output: Some[Output & Tensor],
+        lhs_packed: Some[Input & Tensor],
+        rhs_packed: Some[Input & Tensor],
+        ctx: DeviceContext,
+    ) raises:
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        comptime assert conforms_to(type_of(lhs_packed), TileTensorable)
+        comptime assert conforms_to(type_of(rhs_packed), TileTensorable)
+        comptime assert ctx.target.is_cpu(), "the SME kernel is host-only"
+        comptime assert share0 >= 0 and share0 <= 1, "share0 is a fraction"
+        var out_tile = output.to_tile_tensor[.int8]()
+        var lhs_tile = lhs_packed.to_tile_tensor[.int8]().as_imm()
+        var rhs_tile = rhs_packed.to_tile_tensor[.int8]().as_imm()
+        var m = Int(out_tile.dim[0]())
+        var n = Int(out_tile.dim[1]())
+        var k = Int(lhs_tile.dim[1]())
+
+        var lib = OwnedDLHandle(path=getenv("RIPPLE_SME_SO"))
+        var lhs_size = lib.get_function[Int]("ripple_sme_i8_pack_lhs_size")(
+            m, k
+        )
+        var rhs_size_fn = lib.borrow().get_function[
+            def(Int, Int) thin abi(.c) -> Int
+        ]("ripple_sme_i8_pack_rhs_size")
+        if Int(lhs_tile.num_elements()) != lhs_size or Int(
+            rhs_tile.num_elements()
+        ) != rhs_size_fn(n, k):
+            raise Error("ripple_sme_i8_matmul_pinned: shape mismatch")
+        var clusters = lib.get_function[Int]("ripple_sme_num_clusters")()
+        if clusters < 1:
+            raise Error("ripple_sme_i8_matmul_pinned: no CPU clusters")
+        var kernel = lib.borrow().get_function[I8MatmulOnClusterFn](
+            "ripple_sme_i8_matmul_on_cluster"
+        )
+
+        var out_addr = Int(out_tile.unsafe_ptr())
+        var lhs_addr = Int(lhs_tile.unsafe_ptr())
+        var rhs_addr = Int(rhs_tile.unsafe_ptr())
+        comptime block = 32
+        var m_blocks = ceildiv(m, block)
+        var n_blocks = ceildiv(n, block)
+        var split_rows = m_blocks >= clusters or m_blocks >= n_blocks
+        var work = m_blocks if split_rows else n_blocks
+        var codes = List[Int32](length=clusters, fill=0)
+        var codes_ptr = codes.unsafe_ptr()
+
+        def task(
+            c: Int,
+        ) {
+            var kernel,
+            var rhs_size_fn,
+            var out_addr,
+            var lhs_addr,
+            var rhs_addr,
+            var m,
+            var n,
+            var k,
+            var work,
+            var clusters,
+            var split_rows,
+            var codes_ptr,
+            imm,
+        }:
+            var first = _cluster_start(c, clusters, work, Float64(share0))
+            var last = _cluster_start(c + 1, clusters, work, Float64(share0))
+            if last <= first:
+                return
+            var rc: Int32
+            if split_rows:
+                var m0 = first * block
+                var rows = min(last * block, m) - m0
+                rc = kernel(
+                    c,
+                    out_addr + m0 * n,
+                    n,
+                    lhs_addr + m0 * k,
+                    rhs_addr,
+                    rows,
+                    n,
+                    k,
+                    Int32(clamp_min),
+                    Int32(clamp_max),
+                    Int32(zero_point),
+                )
+            else:
+                var n0 = first * block
+                var cols = min(last * block, n) - n0
+                rc = kernel(
+                    c,
+                    out_addr + n0,
+                    n,
+                    lhs_addr,
+                    rhs_addr + rhs_size_fn(n0, k),
+                    m,
+                    cols,
+                    k,
+                    Int32(clamp_min),
+                    Int32(clamp_max),
+                    Int32(zero_point),
+                )
+            codes_ptr[c] = rc
+
+        sync_parallelize(task, clusters)
+        _ = lib^
+        for i in range(clusters):
+            if codes[i] == 1:
+                raise Error(
+                    "ripple_sme_i8_matmul_pinned: no SME, or the streaming"
+                    " vector length isn't 512 bits"
+                )
+            if codes[i] == 3:
+                raise Error(
+                    "ripple_sme_i8_matmul_pinned: can't pin to cluster ", i
+                )
+            if codes[i] != 0:
+                raise Error(
+                    "ripple_sme_i8_matmul_pinned: kernel failed, code ",
                     codes[i],
                 )

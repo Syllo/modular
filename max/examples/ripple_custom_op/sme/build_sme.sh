@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Cross-compiles the Ripple SME f32 matmul from ripple-test-suite, plus the
-# packing wrapper in c/, into build/libripple_sme.so for aarch64 Linux.
+# Cross-compiles the Ripple SME f32 and int8 matmuls from ripple-test-suite,
+# plus the wrappers in c/, into build/libripple_sme.so for aarch64 Linux.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 RIPPLE_BIN="${RIPPLE_BIN:?set RIPPLE_BIN to the bin directory of a Ripple clang}"
@@ -29,6 +29,13 @@ mkdir -p "$here/build"
   -fenable-ripple -march=armv9.2-a+sve2+sme -msve-streaming-vector-bits=512 \
   -O3 -fPIC -shared -I"$RIPPLE_SME_INC" -I"$kdir" \
   "$kdir/ripple_matmul_f32_f32p_f32p_sme_mopa.cpp" \
-  "$here/c/ripple_sme_linear.cpp" "$here/build/ripple_pack_lhs.o" \
+  "$kdir/ripple_matmul_i8_i8p_i8p_sme_mopa.cpp" \
+  "$here/c/sme_f32_wrapper.cpp" "$here/c/sme_i8_wrapper.cpp" \
+  "$here/build/ripple_pack_lhs.o" \
   -o "$here/build/libripple_sme.so"
 file "$here/build/libripple_sme.so"
+
+# Optional: LD_PRELOAD shim that makes MAX compile for a known CPU on boards
+# whose CPU part LLVM doesn't recognize (see c/cpuinfo_shim.c).
+"$RIPPLE_BIN/clang" --target=aarch64-linux-gnu -O2 -fPIC -shared \
+  "$here/c/cpuinfo_shim.c" -ldl -o "$here/build/cpuinfo_shim.so"

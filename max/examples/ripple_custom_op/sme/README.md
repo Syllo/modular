@@ -13,21 +13,35 @@ On an x86_64 host, the aarch64 Python and MAX nightly run under `qemu-aarch64`
 user mode, with SME at a 512-bit streaming vector length, the length the
 kernel assumes.
 
-| Path                      | Content                                                                 |
-|---------------------------|-------------------------------------------------------------------------|
-| `c/ripple_sme_linear.cpp` | Packs row-major operands into the kernel's layout and calls it          |
-| `build_sme.sh`            | Cross-compiles the kernel and wrapper into `build/libripple_sme.so`     |
-| `kernels/`                | Custom op `ripple_sme_linear`, loads the library with `OwnedDLHandle`   |
-| `mlp_graph.py`            | Builds and runs the graph, checks it against numpy                      |
-| `mnist_train.py`          | Trains an MNIST MLP with numpy on the host                              |
-| `mnist_graph.py`          | Runs that MLP with every layer on SME, reports test accuracy            |
-| `bench_mnist.py`          | Times the MLP with SME custom ops against MAX's own matmul              |
-| `c/sme_units_bench.cpp`   | Kernel-only benchmark, one pinned thread per core, counts SME units     |
-| `c/sme_layers_bench.cpp`  | Kernel-only benchmark on the MLP's layer shapes, one thread per cluster |
-| `c/ripple_pack_lhs.c`     | Ripple version of the activation packer                                 |
-| `FINDINGS.md`             | Findings, measurements, and how to reproduce them                       |
-| `setup_qemu_env.sh`       | Creates an aarch64 venv with the MAX nightly                            |
-| `run_qemu.sh`             | Runs the venv's Python under QEMU with SME VL = 512 bits                |
+Files marked **Ripple** contain Ripple code; the others are plain C, Mojo or
+Python around the Ripple kernels (layout transforms, pinning, graphs).
+
+| Path                        | Content                                                                              |
+|-----------------------------|--------------------------------------------------------------------------------------|
+| `c/sme_f32_wrapper.cpp`     | Packs row-major operands into the f32 kernel's layout and calls it                   |
+| `c/sme_i8_wrapper.cpp`      | Quantizes and packs activations for the int8 kernel and calls it                     |
+| `c/ripple_pack_lhs.c`       | **Ripple**: activation packer for the f32 kernel                                     |
+| `build_sme.sh`              | Cross-compiles the **Ripple** kernels and the wrappers into `build/libripple_sme.so` |
+| `kernels/sme_ops.mojo`      | The MAX custom ops; load the library with `OwnedDLHandle`                            |
+| `kernels/max_i8mm_ops.mojo` | int8 baseline op calling MAX's own matmul (I8MM), and a target debug op              |
+| `mlp_graph.py`              | Builds and runs the graph, checks it against numpy                                   |
+| `mnist_train.py`            | Trains an MNIST MLP with numpy on the host                                           |
+| `mnist_graph.py`            | Runs that MLP with every layer on SME, reports test accuracy                         |
+| `mnist_int8.py`             | Quantizes the MLP to int8 (host), runs it on the int8 kernel (SME)                   |
+| `bench_mnist.py`            | Times the MLP with SME custom ops against MAX's own matmul                           |
+| `bench_layers_max.py`       | Times MAX's own matmul on each layer's shapes                                        |
+| `bench_onnxruntime.py`      | int8 baseline: the quantized MLP in ONNX Runtime                                     |
+| `c/cpuinfo_shim.c`          | `LD_PRELOAD` shim so MAX compiles for a CPU it knows (see `FINDINGS.md`)             |
+| `c/sme_units_bench.cpp`     | Kernel-only benchmark, one pinned thread per core, counts SME units                  |
+| `c/sme_layers_bench.cpp`    | Kernel-only benchmark on the MLP's layer shapes, one thread per cluster              |
+| `FINDINGS.md`               | Findings, measurements, and how to reproduce them                                    |
+| `setup_qemu_env.sh`         | Creates an aarch64 venv with the MAX nightly                                         |
+| `run_qemu.sh`               | Runs the venv's Python under QEMU with SME VL = 512 bits                             |
+
+The Ripple matmul kernels themselves (`ripple_matmul_f32_f32p_f32p_sme_mopa`,
+`ripple_matmul_i8_i8p_i8p_sme_mopa`) come unchanged from
+[ripple-test-suite](https://github.com/qualcomm/ripple-test-suite/tree/main/mini_apps/perf/aarch64);
+`build_sme.sh` clones it.
 
 See `FINDINGS.md` for results on SME hardware.
 

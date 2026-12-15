@@ -269,6 +269,20 @@ def main() -> None:
             ConstMlp(weights, sme=True, two_phase=(PACKERS[impl], int(tasks))),
             weights,
         )
+    # int8 graph from mnist_int8.py; its logits are quantized, so it's only
+    # checked on predictions below.
+    i8_path = os.environ.get("BENCH_I8", "")
+    if i8_path:
+        from mnist_int8 import build_graph, build_max_graph
+
+        i8 = dict(np.load(i8_path))
+        for name, graph in (
+            ("sme_i8", build_graph(i8)),
+            ("max_i8", build_max_graph(i8)),
+        ):
+            start = time.perf_counter()
+            models[name] = session.load(graph)
+            print(f"{name}: compiled in {time.perf_counter() - start:.1f} s")
     print(
         "ripple_sme_pack_rhs calls while compiling the constant graphs:",
         lib.ripple_sme_pack_rhs_calls() - before,
@@ -277,9 +291,13 @@ def main() -> None:
     # Same results from every graph before timing them.
     x = Buffer.from_numpy(np.ascontiguousarray(x_test[:1000]))
     outputs = {name: m.execute(x)[0].to_numpy() for name, m in models.items()}
-    for out in outputs.values():
+    for name, out in outputs.items():
+        if name.endswith("_i8"):
+            agree = (out.argmax(1) == outputs["max"].argmax(1)).mean()
+            print(f"{name} predictions matching fp32: {agree:.1%}")
+            continue
         np.testing.assert_allclose(out, outputs["max"], rtol=1e-3, atol=1e-3)
-    print("all outputs match\n")
+    print("all fp32 outputs match\n")
 
     names = list(models)
     print(f"{'batch':>6}" + "".join(f" {n + ' ms':>13}" for n in names))

@@ -3,7 +3,8 @@
 // to it, rows split by share0 like ripple_sme_matmul_prepacked_pinned.
 // Packing isn't timed.
 //
-// Usage: sme_layers_bench <batch> <share0> [<share0> ...]
+// Usage: sme_layers_bench [--i8] <batch> <share0> [<share0> ...]
+// --i8 times ripple_matmul_i8_i8p_i8p_sme_mopa instead of the f32 kernel.
 
 #include <algorithm>
 #include <chrono>
@@ -16,11 +17,13 @@
 #include <vector>
 
 #include "ripple_matmul_f32_f32p_f32p_sme_mopa.h"
+#include "ripple_matmul_i8_i8p_i8p_sme_mopa.h"
 
 namespace {
 constexpr size_t kBlock = 32;
 constexpr int kReps = 30;
 size_t round_up(size_t v) { return (v + kBlock - 1) / kBlock * kBlock; }
+bool use_i8 = false;
 
 std::vector<cpu_set_t> clusters() {
   std::map<int, cpu_set_t> by_id;
@@ -42,7 +45,7 @@ std::vector<cpu_set_t> clusters() {
   return result;
 }
 
-// Same split as _cluster_start in ripple_sme_ops.mojo.
+// Same split as _cluster_start in sme_ops.mojo.
 size_t cluster_start(size_t c, size_t n_clusters, size_t work, double share0) {
   if (c == 0)
     return 0;
@@ -60,8 +63,8 @@ struct Layer {
 struct Job {
   const cpu_set_t *cpus;
   pthread_barrier_t *barrier;
-  const float *lhs, *rhs;
-  float *out;
+  const void *lhs, *rhs;
+  void *out;
   size_t m0, rows, N, K;
   double busy_s = 0;  // median per-rep time of this thread's own slice
 };
@@ -73,11 +76,18 @@ void *run_job(void *arg) {
   for (int r = 0; r < kReps + 1; ++r) {
     pthread_barrier_wait(job->barrier);
     auto t0 = std::chrono::steady_clock::now();
-    if (job->rows)
+    if (job->rows && use_i8)
+      ripple_matmul_i8_i8p_i8p_sme_mopa(
+          job->rows, job->N, job->K,
+          static_cast<const int8_t *>(job->lhs) + job->m0 * job->K, job->rhs,
+          static_cast<int8_t *>(job->out) + job->m0 * job->N, job->N, 1, -128,
+          127, 0);
+    else if (job->rows)
       ripple_matmul_f32_f32p_f32p_sme_mopa(
-          job->rows, job->N, job->K, job->lhs + job->m0 * job->K, job->rhs,
-          job->out + job->m0 * job->N, job->N * sizeof(float), sizeof(float),
-          -1e30f, 1e30f);
+          job->rows, job->N, job->K,
+          static_cast<const float *>(job->lhs) + job->m0 * job->K, job->rhs,
+          static_cast<float *>(job->out) + job->m0 * job->N,
+          job->N * sizeof(float), sizeof(float), -1e30f, 1e30f);
     times.push_back(
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
             .count());
@@ -94,8 +104,10 @@ void *run_job(void *arg) {
 double time_layer(const std::vector<cpu_set_t> &cpus, size_t M, Layer layer,
                   double share0, std::vector<double> &per_cluster) {
   const size_t Mp = round_up(M), Np = round_up(layer.N);
-  std::vector<float> lhs(Mp * layer.K, 0.25f);
-  std::vector<float> rhs(Np * (layer.K + 1), 0.5f);
+  // Buffers sized for f32; the int8 layouts (K a multiple of 4) are smaller.
+  // Small values keep int8 accumulators and the scale away from overflow.
+  std::vector<float> lhs(Mp * layer.K, use_i8 ? 0.0f : 0.25f);
+  std::vector<float> rhs(Np * (layer.K + 2), use_i8 ? 0.0f : 0.5f);
   std::vector<float> out(M * layer.N);
   const size_t n = cpus.size(), work = Mp / kBlock;
   pthread_barrier_t barrier;
@@ -134,16 +146,21 @@ double time_layer(const std::vector<cpu_set_t> &cpus, size_t M, Layer layer,
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "--i8") {
+    use_i8 = true;
+    ++argv;
+    --argc;
+  }
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s <batch> <share0> [<share0> ...]\n",
+    std::fprintf(stderr, "usage: %s [--i8] <batch> <share0> [<share0> ...]\n",
                  argv[0]);
     return 1;
   }
   const size_t M = std::strtoul(argv[1], nullptr, 10);
   const std::vector<Layer> layers = {{784, 256}, {256, 128}, {128, 10}};
   const std::vector<cpu_set_t> cpus = clusters();
-  std::printf("batch %zu, %zu clusters, median of %d reps\n", M, cpus.size(),
-              kReps);
+  std::printf("%s, batch %zu, %zu clusters, median of %d reps\n",
+              use_i8 ? "int8" : "f32", M, cpus.size(), kReps);
   for (int a = 2; a < argc; ++a) {
     const double share0 = std::strtod(argv[a], nullptr);
     double total = 0;
@@ -154,7 +171,7 @@ int main(int argc, char **argv) {
       total += s;
       double useful = 2.0 * M * layer.N * layer.K / s / 1e9;
       double padded = 2.0 * round_up(M) * round_up(layer.N) * layer.K / s / 1e9;
-      std::printf("  %4zu -> %3zu: %7.3f ms  %6.0f GFLOP/s useful, %6.0f "
+      std::printf("  %4zu -> %3zu: %7.3f ms  %6.0f GOP/s useful, %6.0f "
                   "padded; per cluster ms:",
                   layer.K, layer.N, s * 1e3, useful, padded);
       for (double p : per)

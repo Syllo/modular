@@ -130,9 +130,23 @@ const std::vector<cpu_set_t> &cluster_cpu_sets() {
       }
       std::fclose(f);
     }
+    // RIPPLE_SME_CORE_OFFSET=<i> narrows each set to the cluster's i-th
+    // core (wrapping), to pin SME threads to one core instead of the cluster.
+    const char *offset_env = std::getenv("RIPPLE_SME_CORE_OFFSET");
     std::vector<cpu_set_t> result;
-    for (auto &entry : by_id)
-      result.push_back(entry.second);
+    for (auto &entry : by_id) {
+      cpu_set_t set = entry.second;
+      if (offset_env && *offset_env) {
+        std::vector<int> cpus;
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+          if (CPU_ISSET(cpu, &set))
+            cpus.push_back(cpu);
+        CPU_ZERO(&set);
+        CPU_SET(cpus[std::strtoul(offset_env, nullptr, 10) % cpus.size()],
+                &set);
+      }
+      result.push_back(set);
+    }
     return result;
   }();
   return sets;
@@ -141,6 +155,20 @@ const std::vector<cpu_set_t> &cluster_cpu_sets() {
 
 extern "C" size_t ripple_sme_num_clusters() {
   return cluster_cpu_sets().size();
+}
+
+// Pins the calling thread to `cluster`'s cores and saves its old affinity
+// in `saved`. Also used by sme_i8_wrapper.cpp.
+bool ripple_sme_pin_to_cluster(size_t cluster, cpu_set_t *saved) {
+  const std::vector<cpu_set_t> &sets = cluster_cpu_sets();
+  pthread_t self = pthread_self();
+  return cluster < sets.size() &&
+         pthread_getaffinity_np(self, sizeof(*saved), saved) == 0 &&
+         pthread_setaffinity_np(self, sizeof(cpu_set_t), &sets[cluster]) == 0;
+}
+
+void ripple_sme_restore_affinity(const cpu_set_t *saved) {
+  pthread_setaffinity_np(pthread_self(), sizeof(*saved), saved);
 }
 
 // ripple_sme_linear_packed_ld on a core of `cluster`: pins the calling thread
@@ -165,7 +193,7 @@ extern "C" int ripple_sme_linear_packed_ld_on_cluster(
 }
 
 // Activation packing for the two-phase path: the graph runs a pack op, then
-// a matmul op on the packed activations (see ripple_sme_ops.mojo).
+// a matmul op on the packed activations (see sme_ops.mojo).
 
 extern "C" size_t ripple_sme_pack_lhs_size(size_t M, size_t K) {
   return round_up(M) * K;

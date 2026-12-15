@@ -25,21 +25,37 @@ number comes from our own runs; see [Reproduce](#reproduce).
   with pinned, balanced threads, against 4.5 ms for the best MAX graph. The
   MAX integration costs little there; the kernel runs at about half its
   small-problem throughput on these shapes.
+- In fp32, 3 SME units are only 1.2x faster than MAX's NEON matmul on all 18
+  cores at batch 10,000 (layer by layer, finding 9).
+- An int8 version (the suite's `ripple_matmul_i8_i8p_i8p_sme_mopa`, weights
+  quantized after training) keeps the accuracy (96.77% against 96.78%) and
+  runs the MLP in 1.6 ms at batch 10,000. The kernel alone needs 1.4 ms, 3.1x
+  less than fp32.
+- Against a fair int8 baseline, the same quantized model in ONNX Runtime
+  (NEON dot product and I8MM, 18 cores), SME int8 only wins at batch 10,000
+  (about 1.2x); it's about even at 2048 to 4096 and slower below, mostly
+  because of our per-op overhead.
+- MAX compiles for CPU `generic` on this board, because LLVM doesn't know its
+  CPU part number, so MAX's own int8 matmul can't use I8MM. With an
+  `LD_PRELOAD` shim that reports a known Oryon part, it does, and SME int8 is
+  3x faster than MAX's own int8 MLP at batch 10,000 (finding 11).
 
 ## Test system
 
-| Item                  | Value                                                                                                                                                                       |
-|-----------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| SoC                   | Snapdragon X2 Elite (upstream Linux name: Glymur), compute reference design board                                                                                           |
-| CPU                   | 18 cores, implementer `0x51`, part `0x002`, variant `0x2` (`/proc/cpuinfo`)                                                                                                 |
-| Clusters              | 3 of 6 cores, each sharing an L2: cores 0-5 up to 3.42 GHz, 6-11 and 12-17 up to 4.03 GHz                                                                                   |
-| SME                   | `sme smei8i32 smef16f32 smeb16f32 smef32f32`; streaming vector length 512 bits (`/proc/sys/abi/sme_default_vector_length` = 64)                                             |
-| OS                    | Debian GNU/Linux 13 (trixie), kernel 7.2.0-rc3, glibc 2.41                                                                                                                  |
-| Python                | CPython 3.12.16 (uv's aarch64 build), numpy 2.5.5                                                                                                                           |
-| MAX                   | `max` 27.1.0.dev2026121205 nightly wheel, `mojo-compiler` 1.4.0.dev2026121205                                                                                               |
-| Kernel                | `ripple_matmul_f32_f32p_f32p_sme_mopa` from [ripple-test-suite](https://github.com/qualcomm/ripple-test-suite) `632741bdd829` (2026-12-07), `mini_apps/perf/aarch64/`       |
-| Compiler              | Ripple clang 24.0.0 ([qualcomm/ripple](https://github.com/qualcomm/ripple) `e368bcfecdde`), `-fenable-ripple -march=armv9.2-a+sve2+sme -msve-streaming-vector-bits=512 -O3` |
-| QEMU (emulation runs) | `qemu-aarch64` 8.2.2 user mode on an x86_64 host, `-cpu max,sme-default-vector-length=64`                                                                                   |
+| Item                  | Value                                                                                                                                                                                                         |
+|-----------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| SoC                   | Snapdragon X2 Elite (upstream Linux name: Glymur), compute reference design board                                                                                                                             |
+| CPU                   | 18 cores, implementer `0x51`, part `0x002`, revision 1; variant `0x2` on cores 0-5, `0x1` on cores 6-17 (`/proc/cpuinfo`, MIDR `0x512f0021` / `0x511f0021`)                                                   |
+| Clusters              | 3 of 6 cores, each sharing an L2: cores 0-5 up to 3.42 GHz, 6-11 and 12-17 up to 4.03 GHz                                                                                                                     |
+| SME                   | `sme smei8i32 smef16f32 smeb16f32 smef32f32`; streaming vector length 512 bits (`/proc/sys/abi/sme_default_vector_length` = 64)                                                                               |
+| OS                    | Debian GNU/Linux 13 (trixie), kernel 7.2.0-rc3, glibc 2.41                                                                                                                                                    |
+| Python                | CPython 3.12.16 (uv's aarch64 build), numpy 2.5.5                                                                                                                                                             |
+| MAX                   | `max` 27.1.0.dev2026121205 nightly wheel, `mojo-compiler` 1.4.0.dev2026121205                                                                                                                                 |
+| Kernels               | `ripple_matmul_f32_f32p_f32p_sme_mopa` and `ripple_matmul_i8_i8p_i8p_sme_mopa` from [ripple-test-suite](https://github.com/qualcomm/ripple-test-suite) `632741bdd829` (2026-12-07), `mini_apps/perf/aarch64/` |
+| Compiler              | Ripple clang 24.0.0 ([qualcomm/ripple](https://github.com/qualcomm/ripple) `e368bcfecdde`), `-fenable-ripple -march=armv9.2-a+sve2+sme -msve-streaming-vector-bits=512 -O3`                                   |
+| MAX compile target    | CPU `generic`: LLVM doesn't know part `0x002` (finding 11)                                                                                                                                                    |
+| ONNX Runtime          | `onnxruntime` 1.32.0 (aarch64 wheel), CPU execution provider, default threads                                                                                                                                 |
+| QEMU (emulation runs) | `qemu-aarch64` 8.2.2 user mode on an x86_64 host, `-cpu max,sme-default-vector-length=64`                                                                                                                     |
 
 ## Findings
 
@@ -253,6 +269,161 @@ Batch 10,000, `share0` 0.18:
 - At batch 1024 there are only 32 row panels; with 0.18, cluster 0's 6 panels
   make it the slowest. Smaller batches need a smaller share, or no cluster 0.
 
+### 9. MAX's own matmul on the layer shapes
+
+`bench_layers_max.py` times each layer as its own MAX graph, `x @ w + b`
+(+ ReLU) with constant weights, like `max_const`. MAX's thread pool uses all
+18 cores (NEON, no SME). Against the SME floor of finding 8 (`share0` 0.18):
+
+| Layer      |      MAX, batch 10,000 |       SME, batch 10,000 | MAX, batch 1024 | SME, batch 1024 |
+|------------|-----------------------:|------------------------:|----------------:|----------------:|
+| 784 -> 256 | 4.328 ms (928 GFLOP/s) | 3.532 ms (1136 GFLOP/s) |        0.641 ms |        0.396 ms |
+| 256 -> 128 | 0.860 ms (762 GFLOP/s) |  0.737 ms (889 GFLOP/s) |        0.296 ms |        0.051 ms |
+| 128 -> 10  |  0.267 ms (96 GFLOP/s) |                0.115 ms |        0.231 ms |        0.022 ms |
+| Total      |               5.455 ms |                4.385 ms |        1.168 ms |        0.469 ms |
+
+- In fp32, 18 NEON cores nearly match 3 SME units at batch 10,000 (1.2x).
+- MAX does poorly on the narrow last layer and at batch 1024.
+- The SME batch-1024 numbers come from a later run than finding 8's
+  (0.469 against 0.727 ms total): the board is noisy at this size.
+
+### 10. int8 on SME
+
+The suite's int8 kernel, `ripple_matmul_i8_i8p_i8p_sme_mopa`, accumulates
+int8 x int8 products into int32 ZA tiles with SMOPA (4 k values per step, 4x
+the multiply-adds of FMOPA in fp32), then requantizes each output to int8:
+`clamp(roundeven(float(acc) * scale[n] + zero_point))`. It expects 32-row
+input panels with 4 consecutive k values together, and per 32-column weight
+block: 32 int32 biases, the weights in groups of 4 k values, 32 float scales.
+
+- **Quantization** (`mnist_int8.py quantize`, numpy, after training):
+  symmetric int8 weights with one scale per output column; int8 activations
+  with one scale and zero point per layer, from the 0.01 and 99.99
+  percentiles over 10,000 training images. The input zero point is folded
+  into the bias, since the kernel doesn't subtract it. ReLU is the clamp at
+  the output zero point. The weights are packed in numpy and embedded as
+  graph constants.
+- **Graph** (`mnist_int8.py`, `build_graph`): `ripple_sme_quant_pack_lhs`
+  (quantize and pack the fp32 input), then per layer
+  `ripple_sme_i8_matmul_pinned` (one pinned task per cluster, `share0`
+  0.18), with `ripple_sme_i8_pack_lhs` between layers, and the logits
+  dequantized with MAX ops. All of this except the kernel is plain C
+  (`c/sme_i8_wrapper.cpp`) and Mojo (`kernels/sme_ops.mojo`).
+- **Accuracy:** 96.77% (fp32: 96.78%). The graph matches a numpy model of
+  the kernel: 7 of 100,000 logits differ by one int8 step (rounding), none by
+  more.
+
+Kernel only (`sme_layers_bench --i8`, same method as finding 8):
+
+| Layer      |    int8, batch 10,000 | fp32, batch 10,000 | int8, batch 1024 | fp32, batch 1024 |
+|------------|----------------------:|-------------------:|-----------------:|-----------------:|
+| 784 -> 256 | 1.093 ms (3674 GOP/s) |           3.532 ms |         0.256 ms |         0.396 ms |
+| 256 -> 128 | 0.219 ms (2988 GOP/s) |           0.737 ms |         0.028 ms |         0.051 ms |
+| 128 -> 10  |              0.096 ms |           0.115 ms |         0.011 ms |         0.022 ms |
+| Total      |              1.408 ms |           4.385 ms |         0.295 ms |         0.469 ms |
+
+At batch 1024, leaving cluster 0 idle (`share0` 0) is faster in int8:
+0.221 ms.
+
+The packing ops first moved one byte at a time and cost as much as the
+matmuls. Each group of 4 k values is contiguous in both layouts, so packing
+is a transpose of 32-bit words; rewriting the packers that way made them 2x
+to 9x faster (batch 10,000, one task: quantize and pack 784 columns
+3.44 -> 1.54 ms, int8 pack of 256 columns 1.66 -> 0.74 ms).
+
+MNIST MLP, median ms per call (`bench_mnist.py` with `BENCH_I8`):
+
+| Batch | `max_const` (fp32) | `sme_mt12` (fp32) | `sme_i8` |
+|------:|-------------------:|------------------:|---------:|
+|     1 |              0.028 |             0.046 |    0.071 |
+|    16 |              0.465 |             0.049 |    0.071 |
+|   128 |              0.727 |             0.142 |    0.105 |
+|  1024 |              1.396 |             0.332 |    0.241 |
+|  2048 |              1.790 |             0.666 |    0.401 |
+|  4096 |              2.809 |             1.409 |    0.687 |
+| 10000 |              5.627 |             4.599 |    1.607 |
+
+- At batch 10,000 the graph is within 0.2 ms of the kernel-only time.
+- Below batch 128 int8 is slower than fp32 SME: the graph has 7 custom ops,
+  each with a per-call `dlopen`, thread pinning and a pool wait.
+
+### 11. int8 baselines
+
+Comparing int8 SME with fp32 MAX mixes two effects, so we looked for an int8
+baseline without SME.
+
+**MAX's graph API can't express it.** `ops.matmul` on int8 inputs returns
+int8 and wraps around (results are only right modulo 256); casting to int32
+first is exact but runs an int32 x int32 matmul. MAX's CPU matmul does have
+an int8 x int8 -> int32 kernel (I8MM, `linalg/matmul/cpu/i8mm.mojo`), but
+`use_i8mm_fn` only selects it for 8-bit inputs and an int32 output, which a
+graph matmul can't have. `kernels/max_i8mm_ops.mojo` adds a custom op,
+`max_i8mm_matmul`, that calls MAX's `matmul` with an int32 output; the rest
+of `build_max_graph` (bias, requantization, clamps) is MAX graph ops with
+the same math as our kernel, and matches the numpy model the same way.
+
+**MAX compiles for `generic` here.** LLVM maps the `CPU part` of
+`/proc/cpuinfo` to a CPU name; for Qualcomm it knows only `0x001`
+(`oryon-1`), in MAX's LLVM and in upstream LLVM `main` (`Host.cpp`), and the
+upstream Linux kernel lists only `0x001` too. On part `0x002` MAX falls back
+to CPU `generic`: the debug op `max_target_info` reports no SVE, no dot
+product and no I8MM, though `/proc/cpuinfo` lists all three. Upstream LLVM's
+Linux feature detection reads SVE and SME from `/proc/cpuinfo`, but not dot
+product or I8MM, and MAX doesn't appear to use it. Other boards or later
+silicon may report other IDs.
+
+**Workaround:** `c/cpuinfo_shim.c`, an `LD_PRELOAD` library that serves a
+copy of `/proc/cpuinfo` with part `0x001`. MAX then compiles for `oryon-1`
+(I8MM and dot product, no SVE). Use a fresh `MODULAR_CACHE_DIR`. On the
+first layer, batch 10,000, `max_i8mm_matmul` goes from 10.42 ms (`generic`)
+to 3.00 ms (`oryon-1`), against 1.09 ms for the SME int8 kernel.
+
+The workaround is probably not needed on a released machine, whose CPU ID
+LLVM should know. Check first: if `max_target_info` reports I8MM, run
+without the shim.
+
+**ONNX Runtime:** `bench_onnxruntime.py` exports the same quantized model
+(same weights, scales and zero points) in QDQ form; ONNX Runtime fuses it
+into three int8 `QGemm` ops on all cores. It matches the numpy model of our
+kernel to one step (8 of 100,000 logits), with the same accuracy.
+
+The same int8 MLP, median ms per call:
+
+| Batch | MAX int8, `generic` | MAX int8, `oryon-1` (shim) | ONNX Runtime int8 | SME int8 |
+|------:|--------------------:|---------------------------:|------------------:|---------:|
+|     1 |               0.047 |                      0.118 |             0.006 |    0.071 |
+|    16 |               0.497 |                      0.917 |             0.018 |    0.071 |
+|   128 |               0.872 |                      1.495 |             0.064 |    0.105 |
+|  1024 |               2.870 |                      3.139 |             0.204 |    0.241 |
+|  2048 |               4.178 |                      3.294 |             0.377 |    0.401 |
+|  4096 |               6.915 |                      3.673 |             0.697 |    0.687 |
+| 10000 |              13.820 |                      4.770 |       1.886-4.613 |    1.607 |
+
+- Against MAX itself with I8MM, SME int8 is 3x faster at batch 10,000.
+- MAX's I8MM path has a large fixed cost at small batches (0.9 ms at batch
+  16, where ONNX Runtime needs 0.02 ms). Not investigated; the custom op
+  doesn't pass pre-packed weights, and MAX's source notes that the I8MM
+  partitioning isn't tuned yet.
+- ONNX Runtime is the strong NEON int8 reference: SME int8 is only faster at
+  batch 10,000, and about even at 2048 to 4096. Its batch-10,000 time varied
+  between 1.9 and 4.6 ms over three runs; the other sizes were stable.
+
+### 12. Pinning to one core
+
+`RIPPLE_SME_CORE_OFFSET=<i>` pins each cluster's SME thread to the cluster's
+i-th core instead of the whole cluster. Median ms:
+
+| Pinned to         | fp32 pinned 0.18, batch 1024 | fp32 pinned 0.18, batch 10,000 | int8, batch 1024 | int8, batch 10,000 |
+|-------------------|-----------------------------:|-------------------------------:|-----------------:|-------------------:|
+| whole cluster     |                        0.498 |                          4.663 |            0.243 |              1.599 |
+| core +0           |                        0.478 |                          4.961 |            0.232 |              1.709 |
+| core +1           |                        0.496 |                          4.873 |            0.240 |              1.676 |
+| core +2           |                        0.504 |                          5.070 |            0.241 |              1.583 |
+| core +3           |                        0.485 |                          4.825 |            0.241 |              1.621 |
+
+No offset wins consistently; the differences are within run-to-run noise.
+The SME unit belongs to the cluster, so any of its cores reaches it equally.
+
 ## Reproduce
 
 Needs an aarch64 Linux system with SME at a 512-bit streaming vector length
@@ -317,6 +488,51 @@ and the aarch64 cross toolchain; see `README.md` for prerequisites.
     build/sme_layers_bench 1024 0.18 0.3333 0
     ```
 
+   Add `ripple_matmul_i8_i8p_i8p_sme_mopa.cpp` to the build to get the int8
+   kernel, and pass `--i8` first to time it.
+
+7. Finding 9, MAX's matmul on each layer:
+
+    ```sh
+    $PY bench_layers_max.py build/mnist_mlp.npz 10000 1024
+    ```
+
+8. Finding 10, int8: quantize on any host with numpy (needs the MNIST training
+   images), then check and time on the target:
+
+    ```sh
+    python mnist_int8.py quantize <mnist_dir> build/mnist_mlp.npz build/mnist_mlp_i8.npz
+    $PY mnist_int8.py run build/libripple_sme.so build/mnist_mlp_i8.npz
+    BENCH_WORKERS=12 BENCH_I8=build/mnist_mlp_i8.npz \
+      $PY bench_mnist.py build/libripple_sme.so build/mnist_mlp.npz 1 16 128 1024 2048 4096 10000
+    ```
+
+   `mnist_int8.py run` checks both int8 graphs, SME and MAX only.
+
+9. Finding 11, MAX's int8 with I8MM: rerun step 8 through the shim, which
+   `build_sme.sh` builds:
+
+    ```sh
+    sed 's/^CPU part\t: 0x002/CPU part\t: 0x001/' /proc/cpuinfo > build/cpuinfo_oryon1
+    LD_PRELOAD=$PWD/build/cpuinfo_shim.so FAKE_CPUINFO=$PWD/build/cpuinfo_oryon1 \
+      MODULAR_CACHE_DIR=/tmp/max_cache_oryon1 BENCH_I8=build/mnist_mlp_i8.npz \
+      $PY bench_mnist.py build/libripple_sme.so build/mnist_mlp.npz 1 16 128 1024 2048 4096 10000
+    ```
+
+   `max_target_info` in `kernels/max_i8mm_ops.mojo` prints the CPU MAX compiles
+   for.
+
+10. Finding 11, ONNX Runtime: export on a host with numpy and `onnx`, run on the
+    target with `onnxruntime` installed:
+
+    ```sh
+    python bench_onnxruntime.py export build/mnist_mlp_i8.npz build/mnist_mlp_i8.onnx
+    $PY bench_onnxruntime.py run build/mnist_mlp_i8.npz build/mnist_mlp_i8.onnx 1 16 128 1024 2048 4096 10000
+    ```
+
+11. Finding 12: `RIPPLE_SME_CORE_OFFSET=<i>` with the `BENCH_PIN_SHARES=0.18`
+    and `BENCH_I8` runs above.
+
 ## Open items
 
 - Find why the kernel runs at about half its small-problem throughput on the
@@ -327,7 +543,13 @@ and the aarch64 cross toolchain; see `README.md` for prerequisites.
 - Choose `share0` and the task count from the batch size: small batches
   have too few panels for a fixed 0.18 split.
 - Explain the slow 18-task pack at batch 1024.
-- Try the int8 SME kernel (`ripple_matmul_i8_i8p_i8p_sme_mopa`).
+- Cut the int8 graph's per-call cost at small batches: fewer ops (the
+  matmul writing the next layer's packed layout directly; a strided scatter
+  store isn't legal in streaming mode without FA64), and no per-call `dlopen`.
+- Run SME on 3 threads and NEON on the other 15 cores together.
+- Find MAX's I8MM fixed cost at small batches (pre-packed weights?).
+- Recheck the CPU part number and MAX's compile target on final silicon.
+- Try the int8 GEMV from ripple-test-suite PR #30 for batch 1.
 - Switch to the embedded-bitcode path once #8020 is fixed, and drop the
   per-call `dlopen`.
 - Port the `max.nn.legacy` modules to `max.nn` (deprecated in MAX 27.1).
