@@ -12,7 +12,39 @@ Mojo, and from a MAX custom op, on the host CPU.
 | `kernels_dl/`          | Custom op `ripple_add_one_dl`, loaded with `OwnedDLHandle`        |
 | `run_ripple_op.py`     | Declares and runs one of the two ops on the CPU                   |
 
-## Run it
+## Run it with the MAX wheel
+
+This needs no source build: a venv with the MAX nightly we tested (see
+`sme/README.md` for why the exact version matters) and a Ripple clang.
+
+```sh
+F=$PWD/max/examples/ripple_custom_op
+uv venv --python 3.12 env
+uv pip install --python env/bin/python --prerelease allow \
+  --index-strategy unsafe-best-match \
+  --extra-index-url https://whl.modular.com/nightly/simple/ \
+  "max==27.1.0.dev2026121205" "numpy<2.6"
+export RIPPLE_BIN=<ripple-clang>/bin
+$F/build_bitcode.sh
+
+# The kernel from plain Mojo, through @extern and the embedded bitcode:
+env/bin/mojo run --bitcode-libs=$F/build/ripple_kernels.bc $F/standalone_call.mojo
+
+# The custom op that loads the shared library; MAX compiles kernels_dl/
+# when the graph loads, so no precompile step is needed:
+env/bin/python $F/run_ripple_op.py $F/kernels_dl $F/build/libripple_kernels.so
+```
+
+Both print `PASS`. The bitcode op (`kernels/`) fails with the wheel, with
+`Symbols not found: [ ripple_add_one ]`, until the graph compiler fix is
+released (see [Known limitations](#known-limitations)).
+
+## Run it from a source build
+
+To try the bitcode op with the graph compiler fix, build MAX from this
+branch with Bazel. These steps assume a Modular development checkout, where
+`.derived/build/bin` holds the built Mojo packages (`extensibility`,
+`layout`, and so on) that `mojo precompile -I` reads.
 
 Run these commands from the repository root, with `F` set to this directory:
 
@@ -64,7 +96,8 @@ F=$PWD/max/examples/ripple_custom_op
   extern makes all ops in that package fail to load. Keep the two variants in
   separate packages.
 - The compile caches don't detect a changed `.bc` or `.mojoc` at the same
-  path. After a rebuild, clear them:
+  path. After a rebuild, clear them (`utils/clear-cache.sh` is part of the
+  development checkout):
 
     ```sh
     PATH=$PWD/.derived/build/bin:$PATH ./utils/clear-cache.sh .max_cache

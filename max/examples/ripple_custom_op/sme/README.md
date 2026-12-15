@@ -47,17 +47,47 @@ See `FINDINGS.md` for results on SME hardware.
 
 ## Requirements
 
-- A Ripple clang (`RIPPLE_BIN`), and its source tree for `ripple_sme_veclib.h`
-  (`RIPPLE_SME_INC`).
+On the build host (x86_64 or aarch64 Linux):
+
+- A Ripple clang: set `RIPPLE_BIN` to its `bin` directory. `build_sme.sh`
+  also needs `ripple_sme_veclib.h`, which isn't installed with the toolchain;
+  by default it's found in the Ripple source tree next to `RIPPLE_BIN`, or set
+  `RIPPLE_SME_INC` to its directory (`compiler-rt/lib/ripple/aarch64/header`).
 - Ubuntu's aarch64 cross toolchain (`g++-aarch64-linux-gnu`, GCC 14+ runtime
   libraries in `/usr/aarch64-linux-gnu`), for the C++ headers and for
   `__arm_tpidr2_save` in `libgcc_s`.
-- `qemu-aarch64` 8.2+ registered with binfmt_misc, and `uv`.
+- `uv`, and on x86_64, `qemu-aarch64` 8.2+ registered with binfmt_misc.
+
+For running the graphs:
+
+- **The exact MAX nightly we tested, `max==27.1.0.dev2026121205`.** The
+  custom ops in `kernels/` use Mojo syntax from the nightlies (closure capture
+  lists, `thin abi(.c)` function pointers, the `extensibility` API), so the
+  stable `max` from PyPI, or another nightly, may fail to compile them.
+  Install it from Modular's nightly index with prereleases allowed (what
+  `setup_qemu_env.sh` does):
+
+    ```sh
+    uv pip install --prerelease allow --index-strategy unsafe-best-match \
+      --extra-index-url https://whl.modular.com/nightly/simple/ \
+      "max==27.1.0.dev2026121205" "numpy<2.6"
+    ```
+
+  The examples use this wheel, not a Bazel or Pixi build of this repository.
+- **A C compiler named `cc` on `PATH`** for the scripts that import `max.nn`
+  (`mnist_graph.py`, `bench_mnist.py`): on first import, MAX builds Mojo
+  Python extensions with `mojo build`, which links with `cc`. `run_qemu.sh`
+  maps `cc` to the aarch64 cross compiler. On a target without a compiler,
+  see [On SME hardware](#on-sme-hardware).
+- An SME streaming vector length of 512 bits: real hardware with
+  `/proc/sys/abi/sme_default_vector_length` = 64, or QEMU with
+  `QEMU_CPU=max,sme-default-vector-length=64` (`run_qemu.sh` sets it).
 
 ## Run it
 
 ```sh
 F=$PWD/max/examples/ripple_custom_op/sme
+export RIPPLE_BIN=<ripple-clang>/bin   # needed by build_sme.sh
 $F/setup_qemu_env.sh                 # once
 $F/build_sme.sh                      # clones ripple-test-suite into build/
 $F/run_qemu.sh $F/mlp_graph.py $F/build/libripple_sme.so
@@ -85,6 +115,34 @@ $F/run_qemu.sh $F/mnist_graph.py $F/build/libripple_sme.so $F/build/mnist_mlp.np
 
 It checks the logits against numpy, then prints the test accuracy. Pass a
 third argument to classify fewer images.
+
+## On SME hardware
+
+On an aarch64 Linux machine with SME, run the scripts with a native venv
+instead of `run_qemu.sh`:
+
+```sh
+uv python install 3.12
+uv venv --python 3.12 env
+uv pip install --python env/bin/python --prerelease allow \
+  --index-strategy unsafe-best-match \
+  --extra-index-url https://whl.modular.com/nightly/simple/ \
+  "max==27.1.0.dev2026121205" "numpy<2.6"
+env/bin/python $F/mlp_graph.py $F/build/libripple_sme.so
+```
+
+Build `build/libripple_sme.so` on the build host and copy it over, with
+`build/mnist_mlp.npz` for the MNIST scripts. `kernels/` must stay next to the
+scripts: MAX compiles it when a graph loads.
+
+If the machine has no C compiler, the `max.nn` scripts fail on first import.
+Build the extensions once in a venv at the **same absolute path** on another
+aarch64 machine (or under QEMU through `run_qemu.sh`, which provides `cc`),
+by running `python -c "import max.nn"`, then copy the venv's
+`site-packages/max/**/__mojocache__` directories over. Mojo's cache key
+includes the absolute path, so a venv at another path rebuilds them.
+
+`FINDINGS.md` lists the benchmarks and the machine we ran them on.
 
 ## Notes
 

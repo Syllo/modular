@@ -23,7 +23,8 @@ from max.dtype import DType
 from max.functional import custom_op
 from max.tensor import Tensor
 
-# A .mojoc package built with `mojo precompile --bitcode-libs=...`.
+# The op package: a source directory (kernels/ or kernels_dl/), which MAX
+# compiles when the graph loads, or a .mojoc from `mojo precompile`.
 package = Path(sys.argv[1]).resolve()
 
 # The graph compiler doesn't link a package's bitcode into CPU kernels yet.
