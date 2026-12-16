@@ -265,7 +265,7 @@ struct RippleSmeLinearPackedMT:
                     clamp_min,
                     clamp_max,
                 )
-            codes_ptr[t] = rc
+            codes_ptr[unsafe_offset=t] = rc
 
         sync_parallelize(task, tasks)
         _ = lib^
@@ -405,7 +405,7 @@ struct RippleSmeLinearPackedPinned:
                     clamp_min,
                     clamp_max,
                 )
-            codes_ptr[c] = rc
+            codes_ptr[unsafe_offset=c] = rc
 
         sync_parallelize(task, clusters)
         _ = lib^
@@ -605,7 +605,7 @@ struct RippleSmeMatmulPrepackedPinned:
                     clamp_min,
                     clamp_max,
                 )
-            codes_ptr[c] = rc
+            codes_ptr[unsafe_offset=c] = rc
 
         sync_parallelize(task, clusters)
         _ = lib^
@@ -877,7 +877,7 @@ struct RippleSmeI8MatmulPinned:
                     Int32(clamp_max),
                     Int32(zero_point),
                 )
-            codes_ptr[c] = rc
+            codes_ptr[unsafe_offset=c] = rc
 
         sync_parallelize(task, clusters)
         _ = lib^

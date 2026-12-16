@@ -10,7 +10,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
-"""int8 baseline in MAX itself, no SME.
+"""Int8 baseline in MAX itself, no SME.
 
 MAX's CPU matmul has an int8 x int8 -> int32 kernel (I8MM on Arm), but the
 graph API can't reach it: a graph matmul's output dtype is its inputs'. This
@@ -61,8 +61,12 @@ struct MaxTargetInfo:
         comptime assert conforms_to(type_of(output), TileTensorable)
         var out = output.to_tile_tensor[.int32]()
         var ptr = out.unsafe_ptr()
-        ptr[0] = 1 if CompilationTarget.has_neon_int8_matmul() else 0
-        ptr[1] = 1 if CompilationTarget.has_neon_int8_dotprod() else 0
+        ptr[
+            unsafe_offset=0
+        ] = 1 if CompilationTarget.has_neon_int8_matmul() else 0
+        ptr[
+            unsafe_offset=1
+        ] = 1 if CompilationTarget.has_neon_int8_dotprod() else 0
         print(
             "custom op compile target cpu:",
             CompilationTarget._arch(),
