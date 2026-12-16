@@ -39,6 +39,12 @@ number comes from our own runs; see [Reproduce](#reproduce).
   CPU part number, so MAX's own int8 matmul can't use I8MM. With an
   `LD_PRELOAD` shim that reports a known Oryon part, it does, and SME int8 is
   3x faster than MAX's own int8 MLP at batch 10,000 (finding 11).
+- On single layers up to 16384 x 4096 x 4096, SME's lead holds as the
+  matrices grow: 1.4x to 1.9x over MAX and 1.1x to 1.7x over ONNX Runtime in
+  fp32; 1.3x to 2.5x over ONNX Runtime in int8 from K = N = 1024, peaking at
+  7.1 TOP/s. MAX's I8MM catches up at K = N = 4096 and is 5% faster on the
+  largest layer; ONNX Runtime wins in int8 at K = N = 256. On the MNIST MLP,
+  SME int8 is 2x faster than ONNX Runtime at batch 100,000 (finding 13).
 
 ## Test system
 
@@ -424,6 +430,54 @@ i-th core instead of the whole cluster. Median ms:
 No offset wins consistently; the differences are within run-to-run noise.
 The SME unit belongs to the cluster, so any of its cores reaches it equally.
 
+### 13. Larger matrices
+
+`bench_sizes.py` times one layer, `out[M, N] = x[M, K] @ w[K, N]` with
+`K = N`, random constant weights and fp32 input, at M = 1024, 4096 and 16384
+and K = N = 256 to 4096. Each variant is a whole MAX graph or ONNX Runtime
+session (see its docstring); the int8 variants quantize the input and output
+int8 with the same scales, and match the numpy model of the kernel to one
+step. MAX runs through the cpuinfo shim. fp32 SME is
+`ripple_sme_linear_packed_mt` with 12 tasks, which beat the pinned variant
+here at every size but one. Median GFLOP/s (fp32) and GOP/s (int8):
+
+|     M | K = N | MAX fp32 | ONNX Runtime fp32 | SME fp32 | MAX int8 | ONNX Runtime int8 | SME int8 |
+|------:|------:|---------:|------------------:|---------:|---------:|------------------:|---------:|
+|  1024 |   256 |      609 |               996 |     1098 |      165 |              1738 |      592 |
+|  1024 |  1024 |      909 |              1207 |     1513 |     1099 |              3416 |     4536 |
+|  1024 |  2048 |      955 |               989 |     1584 |     1752 |              3814 |     5893 |
+|  1024 |  4096 |      925 |              1379 |     1758 |     3086 |              3715 |     5734 |
+|  4096 |   256 |      740 |              1038 |     1362 |      348 |              2012 |     1536 |
+|  4096 |  1024 |     1020 |              1048 |     1674 |     1905 |              3557 |     4915 |
+|  4096 |  2048 |     1070 |              1258 |     1686 |     3328 |              3629 |     6503 |
+|  4096 |  4096 |      927 |              1362 |     1713 |     5006 |              3618 |     5502 |
+| 16384 |   256 |      901 |               848 |     1453 |     1035 |              2178 |     2312 |
+| 16384 |  1024 |     1159 |              1075 |     1573 |     3481 |              2092 |     5329 |
+| 16384 |  2048 |     1118 |              1236 |     1704 |     4785 |              2812 |     7140 |
+| 16384 |  4096 |      949 |              1318 |     1568 |     5570 |              2869 |     5313 |
+
+- fp32: SME is ahead everywhere, at 1.5 to 1.8 TFLOP/s from K = N = 1024;
+  MAX stays near 1 TFLOP/s.
+- int8: SME is 1.3x to 2.5x faster than ONNX Runtime from K = N = 1024. At
+  K = N = 256 the per-call quantize and pack cost dominates and ONNX Runtime
+  wins until M = 16384.
+- MAX's I8MM improves with K and N, and passes SME on the largest layer.
+  SME int8 drops from 7.1 to 5.3 TOP/s going from K = N = 2048 to 4096,
+  likely the same large-shape inefficiency as in finding 8.
+
+The MNIST MLP at larger batches, median ms (SME int8 and MAX int8 with the
+shim, from `bench_mnist.py`; ONNX Runtime from `bench_onnxruntime.py`):
+
+|   Batch | MAX int8 | ONNX Runtime int8 | SME int8 |
+|--------:|---------:|------------------:|---------:|
+|  10,000 |    4.810 |             1.879 |    1.594 |
+|  20,000 |    6.721 |             4.400 |    3.214 |
+|  50,000 |   17.459 |            12.833 |    8.174 |
+| 100,000 |   45.096 |            32.014 |   15.632 |
+
+ONNX Runtime's times jump between levels from run to run (4.4 or 8.0 ms at
+20,000, 12.8 or 16.0 ms at 50,000); the table has the best of 3 to 5 runs.
+
 ## Reproduce
 
 Needs an aarch64 Linux system with SME at a 512-bit streaming vector length
@@ -533,6 +587,20 @@ and the aarch64 cross toolchain; see `README.md` for prerequisites.
 11. Finding 12: `RIPPLE_SME_CORE_OFFSET=<i>` with the `BENCH_PIN_SHARES=0.18`
     and `BENCH_I8` runs above.
 
+12. Finding 13, larger matrices. `mnist_int8.py run ... sme` or `... max` runs
+    one graph and prints its time:
+
+    ```sh
+    SHAPES="1024x256x256 1024x1024x1024 ... 16384x4096x4096"
+    LD_PRELOAD=$PWD/build/cpuinfo_shim.so FAKE_CPUINFO=$PWD/build/cpuinfo_oryon1 \
+      MODULAR_CACHE_DIR=/tmp/max_cache_oryon1 \
+      $PY bench_sizes.py max build/libripple_sme.so sizes.jsonl $SHAPES
+    $PY bench_sizes.py ort sizes.jsonl $SHAPES
+    ```
+
+    The MNIST rows: steps 9 and 10 with batches 10000 20000 50000 100000, adding
+    `BENCH_WORKERS=12 BENCH_PIN_SHARES=0.18` to step 9.
+
 ## Open items
 
 - Find why the kernel runs at about half its small-problem throughput on the
@@ -546,6 +614,7 @@ and the aarch64 cross toolchain; see `README.md` for prerequisites.
 - Cut the int8 graph's per-call cost at small batches: fewer ops (the
   matmul writing the next layer's packed layout directly; a strided scatter
   store isn't legal in streaming mode without FA64), and no per-call `dlopen`.
+- Find why SME int8 slows down at K = N = 4096 (finding 13).
 - Run SME on 3 threads and NEON on the other 15 cores together.
 - Find MAX's I8MM fixed cost at small batches (pre-packed weights?).
 - Recheck the CPU part number and MAX's compile target on final silicon.

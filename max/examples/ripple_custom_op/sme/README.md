@@ -31,6 +31,7 @@ Python around the Ripple kernels (layout transforms, pinning, graphs).
 | `bench_mnist.py`            | Times the MLP with SME custom ops against MAX's own matmul                           |
 | `bench_layers_max.py`       | Times MAX's own matmul on each layer's shapes                                        |
 | `bench_onnxruntime.py`      | int8 baseline: the quantized MLP in ONNX Runtime                                     |
+| `bench_sizes.py`            | Times one layer at large sizes: SME, MAX and ONNX Runtime, fp32 and int8             |
 | `c/cpuinfo_shim.c`          | `LD_PRELOAD` shim so MAX compiles for a CPU it knows (see `FINDINGS.md`)             |
 | `c/sme_units_bench.cpp`     | Kernel-only benchmark, one pinned thread per core, counts SME units                  |
 | `c/sme_layers_bench.cpp`    | Kernel-only benchmark on the MLP's layer shapes, one thread per cluster              |

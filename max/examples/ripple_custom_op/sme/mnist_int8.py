@@ -22,9 +22,11 @@ Two steps:
         layer, set from 10,000 training images. Packs the weights into the
         kernel's layout and checks accuracy with a numpy model of the kernel.
 
-    mnist_int8.py run <libripple_sme.so> <mnist_mlp_i8.npz>
-        On SME hardware. Builds the int8 graph, checks it against the numpy
-        model and prints the test accuracy.
+    mnist_int8.py run <libripple_sme.so> <mnist_mlp_i8.npz> [sme|max]
+        On SME hardware. Builds the int8 graph on the Ripple SME kernel and
+        the MAX-only int8 graph (or just the one named), checks each against
+        the numpy model and prints its test accuracy and its time for the
+        10,000 test images.
 
 The graph: quantize and pack x -> [int8 matmul -> pack] x 2 -> int8 matmul
 -> dequantize. Each matmul requantizes its int32 result to int8 for the
@@ -167,7 +169,7 @@ def cmd_quantize(mnist_dir: str, fp32_path: str, out_path: str) -> None:
     print("wrote", out_path)
 
 
-def cmd_run(lib: str, path: str) -> None:
+def cmd_run(lib: str, path: str, which: str = "both") -> None:
     os.environ["RIPPLE_SME_SO"] = str(Path(lib).resolve())
     from max.driver import CPU, Buffer
     from max.engine import InferenceSession
@@ -178,14 +180,31 @@ def cmd_run(lib: str, path: str) -> None:
     s, zp = float(d["fc2.out_scale"]), int(d["fc2.out_zp"])
     expected = (reference(d, x_test).astype(np.float32) - zp) * s
     failed = False
-    for name, graph in (
-        ("SME (Ripple kernel)", build_graph(d)),
-        ("MAX only (I8MM matmul)", build_max_graph(d)),
-    ):
+    graphs = {
+        "sme": ("SME (Ripple kernel)", build_graph),
+        "max": ("MAX only (I8MM matmul)", build_max_graph),
+    }
+    for key, (name, build) in graphs.items():
+        if which not in ("both", key):
+            continue
         start = time.perf_counter()
-        model = session.load(graph)
+        model = session.load(build(d))
         print(f"{name}: compiled in {time.perf_counter() - start:.1f} s")
-        logits = model.execute(Buffer.from_numpy(x_test))[0].to_numpy()
+        x = Buffer.from_numpy(x_test)
+        logits = model.execute(x)[0].to_numpy()
+        # Same timing as bench_mnist.py: warm up, then sample for 1 s.
+        for _ in range(3):
+            model.execute(x)
+        times: list[float] = []
+        deadline = time.perf_counter() + 1.0
+        while len(times) < 5 or time.perf_counter() < deadline:
+            start = time.perf_counter()
+            model.execute(x)
+            times.append(time.perf_counter() - start)
+        print(
+            f"  {len(x_test)} images in {np.median(times) * 1e3:.2f} ms"
+            f" (median of {len(times)} runs)"
+        )
         diff = np.abs(logits - expected) / s
         accuracy = (logits.argmax(axis=1) == y_test).mean()
         print(
@@ -310,7 +329,11 @@ def build_graph(
 def main() -> None:
     if len(sys.argv) == 5 and sys.argv[1] == "quantize":
         cmd_quantize(*sys.argv[2:])
-    elif len(sys.argv) == 4 and sys.argv[1] == "run":
+    elif (
+        len(sys.argv) in (4, 5)
+        and sys.argv[1] == "run"
+        and (len(sys.argv) == 4 or sys.argv[4] in ("sme", "max"))
+    ):
         cmd_run(*sys.argv[2:])
     else:
         sys.exit(__doc__)
