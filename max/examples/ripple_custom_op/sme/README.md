@@ -35,6 +35,8 @@ Python around the Ripple kernels (layout transforms, pinning, graphs).
 | `c/cpuinfo_shim.c`          | `LD_PRELOAD` shim so MAX compiles for a CPU it knows (see `FINDINGS.md`)             |
 | `c/sme_units_bench.cpp`     | Kernel-only benchmark, one pinned thread per core, counts SME units                  |
 | `c/sme_layers_bench.cpp`    | Kernel-only benchmark on the MLP's layer shapes, one thread per cluster              |
+| `c/pack_bench.c`            | Activation packing benchmark, checks scalar/Ripple agreement                         |
+| `target_info.py`            | Prints MAX's actual compile target and I8MM/dot-product support                      |
 | `FINDINGS.md`               | Findings, measurements, and how to reproduce them                                    |
 | `setup_qemu_env.sh`         | Creates an aarch64 venv with the MAX nightly                                         |
 | `run_qemu.sh`               | Runs the venv's Python under QEMU with SME VL = 512 bits                             |
@@ -45,6 +47,10 @@ The Ripple matmul kernels themselves (`ripple_matmul_f32_f32p_f32p_sme_mopa`,
 `build_sme.sh` clones it.
 
 See `FINDINGS.md` for results on SME hardware.
+See [REPRODUCE.md](REPRODUCE.md) for the complete sequence, including builds
+for both kernel-only benchmarks, dependency versions, transfers to a board
+without a compiler, all benchmark shapes, and collecting logs.
+[AUDIT-2026-12-17.md](AUDIT-2026-12-17.md) records the December 17, 2026 audit.
 
 ## Requirements
 
@@ -75,6 +81,9 @@ For running the graphs:
     ```
 
   The examples use this wheel, not a Bazel or Pixi build of this repository.
+  In a development shell, unset `MODULAR_PATH` and `MODULAR_DERIVED_PATH`
+  before running the wheel, including under QEMU, to avoid loading the
+  source build's compiler runtime.
 - **A C compiler named `cc` on `PATH`** for the scripts that import `max.nn`
   (`mnist_graph.py`, `bench_mnist.py`): on first import, MAX builds Mojo
   Python extensions with `mojo build`, which links with `cc`. `run_qemu.sh`
@@ -89,6 +98,8 @@ For running the graphs:
 ```sh
 F=$PWD/max/examples/ripple_custom_op/sme
 export RIPPLE_BIN=<ripple-clang>/bin   # needed by build_sme.sh
+export RTS_REV=632741bdd829628ffa61bc0a8c406c2b1b37410d
+unset MODULAR_PATH MODULAR_DERIVED_PATH
 $F/setup_qemu_env.sh                 # once
 $F/build_sme.sh                      # clones ripple-test-suite into build/
 $F/run_qemu.sh $F/mlp_graph.py $F/build/libripple_sme.so
@@ -96,6 +107,12 @@ $F/run_qemu.sh $F/mlp_graph.py $F/build/libripple_sme.so
 
 It prints the first rows of the result and `PASS`. Under QEMU the run takes a
 few minutes, mostly compiling the graph and the Mojo package.
+
+To use an existing test-suite checkout, set `RTS` to its absolute path.
+`RTS_REV` only selects a revision when the build script clones a new tree;
+it does not check out or verify an existing tree. Record `git -C "$RTS"
+rev-parse HEAD` and verify its kernel sources against the recorded revision
+before comparing measurements.
 
 ## MNIST classifier
 
@@ -156,4 +173,7 @@ includes the absolute path, so a venv at another path rebuilds them.
   bitcode path would also need the bitcode built for Mojo's exact host
   triple, `aarch64-unknown-linux-gnu`.
 - The wrapper packs both operands on every call (bias is packed with the RHS).
-  For constant weights, packing once would be the obvious next step.
+  This describes `ripple_sme_linear`, used by the introductory graph and
+  `mnist_graph.py`. The benchmark's `sme_const`, `sme_mt`, pinned and
+  two-phase variants already pack constant weights once during graph
+  compilation; see finding 3 in `FINDINGS.md`.

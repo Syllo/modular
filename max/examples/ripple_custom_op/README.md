@@ -27,6 +27,10 @@ uv pip install --python env/bin/python --prerelease allow \
 export RIPPLE_BIN=<ripple-clang>/bin
 $F/build_bitcode.sh
 
+# In a Modular development shell, keep the wheel from loading the source
+# build's compiler runtime and import paths:
+unset MODULAR_PATH MODULAR_DERIVED_PATH
+
 # The kernel from plain Mojo, through @extern and the embedded bitcode:
 env/bin/mojo run --bitcode-libs=$F/build/ripple_kernels.bc $F/standalone_call.mojo
 
@@ -82,8 +86,27 @@ F=$PWD/max/examples/ripple_custom_op
       $F/build/ripple_ops_dl.mojoc $F/build/libripple_kernels.so
     ```
 
-    Without the second argument, the script runs the bitcode op, which fails
-    with `Symbols not found: [ ripple_add_one ]` (see the next section).
+5. Run the bitcode op with this branch's graph compiler fix:
+
+    ```sh
+    ./bazelw run //max/examples/ripple_custom_op:run_ripple_op -- \
+      $F/build/ripple_ops.mojoc
+    ```
+
+    This prints `PASS` with commit `9431c03d12f` applied. A source build
+    without that fix fails with `Symbols not found: [ ripple_add_one ]`.
+
+6. Run the regression test for the fix:
+
+    ```sh
+    ./bazelw test --nocache_test_results \
+      //GraphCompiler/test/integration/cpu:E2E/custom-op-bitcode.mlir.test
+    ```
+
+See [sme/REPRODUCE.md](sme/REPRODUCE.md) for the complete SME build,
+environment, transfer, correctness and benchmark instructions, and
+[sme/AUDIT-2026-12-17.md](sme/AUDIT-2026-12-17.md) for the December 17, 2026
+audit.
 
 ## Known limitations
 
@@ -95,6 +118,12 @@ F=$PWD/max/examples/ripple_custom_op
 - The JIT compiles every op in a package, so one op with an unresolved
   extern makes all ops in that package fail to load. Keep the two variants in
   separate packages.
+- Use a valid Mojo module name for a precompiled package's filename, such as
+  `ripple_ops.mojoc`. A hyphen in the stem produces an invalid generated
+  `import` and fails before testing bitcode linking.
+- `MODULAR_PATH` and `MODULAR_DERIVED_PATH` from a development shell can
+  make the wheel load a source build's incompatible compiler runtime.
+  Unset both for wheel commands; Bazel supplies its own configuration.
 - The compile caches don't detect a changed `.bc` or `.mojoc` at the same
   path. After a rebuild, clear them (`utils/clear-cache.sh` is part of the
   development checkout):

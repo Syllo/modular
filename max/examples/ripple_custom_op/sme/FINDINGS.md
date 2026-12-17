@@ -9,7 +9,8 @@ number comes from our own runs; see [Reproduce](#reproduce).
 
 - A Ripple C++ kernel using SME runs as a MAX CPU custom op, inside a MAX
   graph, both under `qemu-aarch64` and on real SME hardware. Results match
-  numpy exactly (MNIST MLP: 96.78% test accuracy, 100% agreement).
+  numpy within the runners' tolerances (MNIST MLP: 96.78% test accuracy,
+  100% prediction agreement).
 - MAX can't be told which layout a custom op wants. Embedding the weights as
   graph constants and packing them with a separate custom op works instead:
   the graph compiler's constant folder runs the pack op once at compile time.
@@ -219,7 +220,8 @@ with `share0` 0.18. The pack op has two implementations:
   no `zip`, `uzp`, `trn`, or `tbl` shuffles. A first version with masking in
   the block produced a branch per lane; the edges now take a scalar path.
 
-Single thread, one large-cluster core, packing only:
+Single thread, one large-cluster core, packing only (minimum of 20 runs;
+`c/pack_bench.c`, whose source was recovered during the reproduction audit):
 
 | Shape (M x K) |  Scalar |  Ripple |
 |---------------|--------:|--------:|
@@ -264,6 +266,10 @@ Batch 10,000, `share0` 0.18:
 |                1/3 |            5.070 ms |          0.921 ms |
 | 0 (cluster 0 idle) |            5.798 ms |          0.738 ms |
 
+- These kernel-only totals vary between runs and days. On 2026-12-17 the
+  same benchmark binary measured 3.1 to 4.8 ms (fp32) and 0.95 to 1.25 ms
+  (int8) at batch 10,000 over three rounds; the fp32 784 -> 256 layer
+  alternated between about 2.2 and 3.9 ms.
 - The best MAX graph takes 4.5 ms at batch 10,000, so the MAX integration
   and activation packing add little; the kernel is the limit on these shapes.
 - On the first layer a large cluster does about 510 GFLOP/s, against 850 to
@@ -480,126 +486,23 @@ ONNX Runtime's times jump between levels from run to run (4.4 or 8.0 ms at
 
 ## Reproduce
 
-Needs an aarch64 Linux system with SME at a 512-bit streaming vector length
-(check `/proc/sys/abi/sme_default_vector_length` is 64), or QEMU 8.2+ for
-correctness only. Build on an x86_64 or aarch64 Linux host with a Ripple clang
-and the aarch64 cross toolchain; see `README.md` for prerequisites.
+[REPRODUCE.md](REPRODUCE.md) has every command: building Ripple clang and
+the kernels, preparing the Python environments, copying them to a board
+without a compiler, and each benchmark. Timings need an aarch64 Linux system
+with SME at a 512-bit streaming vector length
+(`/proc/sys/abi/sme_default_vector_length` is 64); QEMU 8.2+ is enough for
+correctness.
 
-1. Build the kernel library, `build/libripple_sme.so` (clones
-   ripple-test-suite into `build/`; pin it with `RTS_REV=632741bdd829`):
+| Findings | Section of `REPRODUCE.md`                                 |
+|----------|-----------------------------------------------------------|
+| 1, 2     | 2, 5 and 7: x86 examples, QEMU, correctness               |
+| 3        | 8: the pack-call counter in `bench_mnist.py`              |
+| 4–10     | 8: kernel-only benchmarks, MNIST graphs, MAX layers, int8 |
+| 11       | 9: I8MM through the cpuinfo shim, ONNX Runtime            |
+| 12, 13   | 10: core offsets, larger matrices, larger batches         |
 
-    ```sh
-    ./build_sme.sh
-    ```
-
-2. Create the Python environment, on the target or under QEMU:
-
-    ```sh
-    ./setup_qemu_env.sh build/aarch64-env   # MAX 27.1.0.dev2026121205, numpy<2.6
-    PY=build/aarch64-env/venv/bin/python    # on QEMU hosts, use ./run_qemu.sh
-    ```
-
-   `max.nn` needs a C compiler on the target (`cc`). Without one, build the
-   `max._kv_cache_ops` extension elsewhere in a venv at the same absolute path,
-   and copy its `__mojocache__` directory over.
-
-3. Train the MNIST weights (any host with numpy; downloads MNIST first, see
-   `README.md`):
-
-    ```sh
-    python mnist_train.py <mnist_dir> build/mnist_mlp.npz
-    ```
-
-4. Check correctness and run the benchmarks on the target:
-
-    ```sh
-    $PY mnist_graph.py build/libripple_sme.so build/mnist_mlp.npz
-    BENCH_WORKERS=1,2,3,4,6,9,12,18 \
-      $PY bench_mnist.py build/libripple_sme.so build/mnist_mlp.npz 1 16 128 1024 10000
-    # Findings 6 and 7: pinned and two-phase variants.
-    BENCH_WORKERS=3,12 BENCH_PIN_SHARES=0.3333,0.18 \
-      BENCH_TWO_PHASE=scalar:18,ripple:18,ripple:6 \
-      $PY bench_mnist.py build/libripple_sme.so build/mnist_mlp.npz 1 16 128 1024 10000
-    ```
-
-5. Count SME units with the kernel-only benchmark. Build it with the same flags
-   as the kernel, plus `-pthread`, then pass core lists:
-
-    ```sh
-    clang++ --target=aarch64-linux-gnu -fenable-ripple \
-      -march=armv9.2-a+sve2+sme -msve-streaming-vector-bits=512 -O3 -pthread \
-      -I<ripple_sme_veclib.h dir> -I<ripple-test-suite>/mini_apps/perf/aarch64 \
-      <ripple-test-suite>/mini_apps/perf/aarch64/ripple_matmul_f32_f32p_f32p_sme_mopa.cpp \
-      c/sme_units_bench.cpp -o build/sme_units_bench
-    build/sme_units_bench 0 6 6,7 6-11 6,12 0,6,12 0-17
-    ```
-
-6. Measure the SME floor on the layer shapes: build `c/sme_layers_bench.cpp`
-   the same way, then pass a batch size and `share0` values:
-
-    ```sh
-    build/sme_layers_bench 10000 0.18 0.3333 0
-    build/sme_layers_bench 1024 0.18 0.3333 0
-    ```
-
-   Add `ripple_matmul_i8_i8p_i8p_sme_mopa.cpp` to the build to get the int8
-   kernel, and pass `--i8` first to time it.
-
-7. Finding 9, MAX's matmul on each layer:
-
-    ```sh
-    $PY bench_layers_max.py build/mnist_mlp.npz 10000 1024
-    ```
-
-8. Finding 10, int8: quantize on any host with numpy (needs the MNIST training
-   images), then check and time on the target:
-
-    ```sh
-    python mnist_int8.py quantize <mnist_dir> build/mnist_mlp.npz build/mnist_mlp_i8.npz
-    $PY mnist_int8.py run build/libripple_sme.so build/mnist_mlp_i8.npz
-    BENCH_WORKERS=12 BENCH_I8=build/mnist_mlp_i8.npz \
-      $PY bench_mnist.py build/libripple_sme.so build/mnist_mlp.npz 1 16 128 1024 2048 4096 10000
-    ```
-
-   `mnist_int8.py run` checks both int8 graphs, SME and MAX only.
-
-9. Finding 11, MAX's int8 with I8MM: rerun step 8 through the shim, which
-   `build_sme.sh` builds:
-
-    ```sh
-    sed 's/^CPU part\t: 0x002/CPU part\t: 0x001/' /proc/cpuinfo > build/cpuinfo_oryon1
-    LD_PRELOAD=$PWD/build/cpuinfo_shim.so FAKE_CPUINFO=$PWD/build/cpuinfo_oryon1 \
-      MODULAR_CACHE_DIR=/tmp/max_cache_oryon1 BENCH_I8=build/mnist_mlp_i8.npz \
-      $PY bench_mnist.py build/libripple_sme.so build/mnist_mlp.npz 1 16 128 1024 2048 4096 10000
-    ```
-
-   `max_target_info` in `kernels/max_i8mm_ops.mojo` prints the CPU MAX compiles
-   for.
-
-10. Finding 11, ONNX Runtime: export on a host with numpy and `onnx`, run on the
-    target with `onnxruntime` installed:
-
-    ```sh
-    python bench_onnxruntime.py export build/mnist_mlp_i8.npz build/mnist_mlp_i8.onnx
-    $PY bench_onnxruntime.py run build/mnist_mlp_i8.npz build/mnist_mlp_i8.onnx 1 16 128 1024 2048 4096 10000
-    ```
-
-11. Finding 12: `RIPPLE_SME_CORE_OFFSET=<i>` with the `BENCH_PIN_SHARES=0.18`
-    and `BENCH_I8` runs above.
-
-12. Finding 13, larger matrices. `mnist_int8.py run ... sme` or `... max` runs
-    one graph and prints its time:
-
-    ```sh
-    SHAPES="1024x256x256 1024x1024x1024 ... 16384x4096x4096"
-    LD_PRELOAD=$PWD/build/cpuinfo_shim.so FAKE_CPUINFO=$PWD/build/cpuinfo_oryon1 \
-      MODULAR_CACHE_DIR=/tmp/max_cache_oryon1 \
-      $PY bench_sizes.py max build/libripple_sme.so sizes.jsonl $SHAPES
-    $PY bench_sizes.py ort sizes.jsonl $SHAPES
-    ```
-
-    The MNIST rows: steps 9 and 10 with batches 10000 20000 50000 100000, adding
-    `BENCH_WORKERS=12 BENCH_PIN_SHARES=0.18` to step 9.
+[AUDIT-2026-12-17.md](AUDIT-2026-12-17.md) records a full rerun of these
+steps on the same board.
 
 ## Open items
 
