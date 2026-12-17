@@ -56,7 +56,9 @@ without a compiler, all benchmark shapes, and collecting logs.
 
 On the build host (x86_64 or aarch64 Linux):
 
-- A Ripple clang: set `RIPPLE_BIN` to its `bin` directory. `build_sme.sh`
+- A Ripple clang: see [Build Ripple clang](REPRODUCE.md#build-ripple-clang)
+  for cloning, configuring and compiling it with the required backends.
+  Set `RIPPLE_BIN` to its `bin` directory. `build_sme.sh`
   also needs `ripple_sme_veclib.h`, which isn't installed with the toolchain;
   by default it's found in the Ripple source tree next to `RIPPLE_BIN`, or set
   `RIPPLE_SME_INC` to its directory (`compiler-rt/lib/ripple/aarch64/header`).

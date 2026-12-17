@@ -12,6 +12,11 @@ Mojo, and from a MAX custom op, on the host CPU.
 | `kernels_dl/`          | Custom op `ripple_add_one_dl`, loaded with `OwnedDLHandle`        |
 | `run_ripple_op.py`     | Declares and runs one of the two ops on the CPU                   |
 
+To build the compiler, follow
+[Build Ripple clang](sme/REPRODUCE.md#build-ripple-clang). It includes the
+clone, pinned source revision, CMake configuration and build commands for
+Clang with the `AArch64`, `X86` and `Hexagon` backends.
+
 ## Run it with the MAX wheel
 
 This needs no source build: a venv with the MAX nightly we tested (see

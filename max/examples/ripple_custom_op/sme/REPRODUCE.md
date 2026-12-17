@@ -5,6 +5,63 @@ These steps cover the x86 examples in the parent directory and findings
 performance commands on the SME board. QEMU is for correctness and preparing
 Python extensions; its timings are not hardware measurements.
 
+## Build Ripple clang
+
+The compiler is built from
+[qualcomm/ripple](https://github.com/qualcomm/ripple). Run the following on an
+x86_64 or aarch64 Linux build host, starting in the Modular repository root.
+These commands create a new sibling checkout; skip this section if you
+already have the matching source and compiler.
+
+```sh
+sudo apt-get install build-essential cmake ninja-build python3 git
+RIPPLE_SRC=$PWD/../ripple
+git clone --filter=blob:none https://github.com/qualcomm/ripple.git "$RIPPLE_SRC"
+git -C "$RIPPLE_SRC" checkout e368bcfecddebf116ded068614af8ea2a8d98d27
+cmake -S "$RIPPLE_SRC/llvm" -B "$RIPPLE_SRC/build" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_ENABLE_ASSERTIONS=ON \
+  -DLLVM_ENABLE_PROJECTS=clang \
+  -DLLVM_TARGETS_TO_BUILD="AArch64;X86;Hexagon" \
+  -DLLVM_INCLUDE_TESTS=OFF
+cmake --build "$RIPPLE_SRC/build" --target clang llvm-config \
+  --parallel "${JOBS:-8}"
+export RIPPLE_BIN=$(realpath "$RIPPLE_SRC/build/bin")
+export RIPPLE_SME_INC=$(realpath "$RIPPLE_SRC/compiler-rt/lib/ripple/aarch64/header")
+git -C "$RIPPLE_SRC" rev-parse HEAD
+"$RIPPLE_BIN/clang" --version
+"$RIPPLE_BIN/clang" --print-targets
+"$RIPPLE_BIN/llvm-config" --targets-built
+test -x "$RIPPLE_BIN/clang++"
+test -f "$RIPPLE_SME_INC/ripple_sme_veclib.h"
+```
+
+`LLVM_ENABLE_PROJECTS=clang` builds Clang and its LLVM dependencies, including
+the Ripple passes. The backend names are case-sensitive: `AArch64`, `X86`
+and `Hexagon`; `X86` includes x86_64. This builds a native compiler that can
+generate code for those targets. The later kernel commands select their
+target explicitly with `--target`; no cross compilation of Clang itself is
+needed. `clang++` is created as a symlink when the `clang` target is built,
+and `llvm-config` is included here to check the enabled backends.
+
+For these CPU examples, Clang with `AArch64` and `X86` is sufficient;
+`Hexagon` also enables DSP code generation. The examples use the system
+linker, C/C++ libraries and ARM cross toolchain, so they do not require
+building LLD, ELD, Polly, MLIR or LLVM runtimes. Linking and running a Hexagon
+program would additionally require the appropriate DSP linker, SDK and
+target runtimes. The SME helper header is inline source code and remains in
+`compiler-rt/lib/ripple/aarch64/header`; it is not necessary to build
+compiler-rt for these examples. Keep the source tree and `RIPPLE_SME_INC`
+available when building the SME library.
+
+The pinned revision needs CMake 3.20+, Python 3.8+, Ninja and a host C/C++
+toolchain supporting C++17. The configuration above was checked with CMake
+3.28.3, Ninja 1.11.1 and GCC 13. Release makes the compiler faster to run; the
+recorded benchmark compiler was built with `CMAKE_BUILD_TYPE=Debug` and
+assertions enabled. Set the build type to `Debug` if reproducing that compiler
+configuration, and reduce `JOBS` if necessary for the build host. Use a separate
+build directory when preserving an existing compiler.
+
 ## 1. Record the checkout and toolchain on the build host
 
 Start in the repository root. Use absolute paths so commands remain valid
