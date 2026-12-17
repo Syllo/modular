@@ -44,8 +44,10 @@ number comes from our own runs; see [Reproduce](#reproduce).
   matrices grow: 1.4x to 1.9x over MAX and 1.1x to 1.7x over ONNX Runtime in
   fp32; 1.3x to 2.5x over ONNX Runtime in int8 from K = N = 1024, peaking at
   7.1 TOP/s. MAX's I8MM catches up at K = N = 4096 and is 5% faster on the
-  largest layer; ONNX Runtime wins in int8 at K = N = 256. On the MNIST MLP,
-  SME int8 is 2x faster than ONNX Runtime at batch 100,000 (finding 13).
+  largest layer, where the 16 MB of weights fall out of cache because the
+  SME kernel has no cache blocking; ONNX Runtime wins in int8 at
+  K = N = 256. On the MNIST MLP, SME int8 is 2x faster than ONNX Runtime at
+  batch 100,000 (finding 13).
 
 ## Test system
 
@@ -468,8 +470,27 @@ here at every size but one. Median GFLOP/s (fp32) and GOP/s (int8):
   K = N = 256 the per-call quantize and pack cost dominates and ONNX Runtime
   wins until M = 16384.
 - MAX's I8MM improves with K and N, and passes SME on the largest layer.
-  SME int8 drops from 7.1 to 5.3 TOP/s going from K = N = 2048 to 4096,
-  likely the same large-shape inefficiency as in finding 8.
+  SME int8 drops from 7.1 to 5.3 TOP/s going from K = N = 2048 to 4096.
+
+The int8 drop follows the size of the weight matrix, not K or N alone. At
+M = 16384, with shapes that keep K x N at 4, 8 and 16 MB of int8 weights
+(GOP/s, one run each):
+
+| Weights |    K |    N | MAX int8 | SME int8 |
+|--------:|-----:|-----:|---------:|---------:|
+|    4 MB | 2048 | 2048 |     4410 |     6935 |
+|    4 MB | 4096 | 1024 |     3927 |     6502 |
+|    4 MB | 1024 | 4096 |     4326 |     6335 |
+|    8 MB | 4096 | 2048 |     5096 |     7593 |
+|    8 MB | 2048 | 4096 |     3446 |     7639 |
+|   16 MB | 4096 | 4096 |     5531 |     5649 |
+
+SME stays at 6.3 to 7.6 TOP/s up to 8 MB in either orientation and drops at
+16 MB. The kernel walks the whole packed weight matrix for every 32-row
+panel of the input, with no cache blocking around the micro-kernel, so once
+the weights stop fitting in cache each panel reads them from memory again.
+MAX's I8MM blocks for the cache and doesn't drop. Tiling the SME kernel over
+K and N should remove the drop; we haven't tried it yet.
 
 The MNIST MLP at larger batches, median ms (SME int8 and MAX int8 with the
 shim, from `bench_mnist.py`; ONNX Runtime from `bench_onnxruntime.py`):
@@ -517,7 +538,8 @@ steps on the same board.
 - Cut the int8 graph's per-call cost at small batches: fewer ops (the
   matmul writing the next layer's packed layout directly; a strided scatter
   store isn't legal in streaming mode without FA64), and no per-call `dlopen`.
-- Find why SME int8 slows down at K = N = 4096 (finding 13).
+- Add cache blocking over K and N to the SME int8 kernel, so the weights
+  stay in cache past 8 MB (finding 13).
 - Run SME on 3 threads and NEON on the other 15 cores together.
 - Find MAX's I8MM fixed cost at small batches (pre-packed weights?).
 - Recheck the CPU part number and MAX's compile target on final silicon.
