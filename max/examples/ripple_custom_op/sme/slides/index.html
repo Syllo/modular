@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ripple SME kernels as MAX custom ops</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface-1: #ffffff;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11, 11, 11, 0.10);
+  --accent: #257de0;
+  --series-sme: #257de0;
+  --series-ort: #f47230;
+  --series-max: #00b894;
+  --code-bg: #f2f2f2;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface-1: #191919;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --border: rgba(255, 255, 255, 0.10);
+    --accent: #338ced;
+    --series-sme: #338ced;
+    --series-ort: #e76624;
+    --series-max: #00a888;
+    --code-bg: #232323;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b;
+  --surface-1: #191919;
+  --text-primary: #efefef;
+  --text-secondary: #9c9c9c;
+  --grid: #303030;
+  --axis: #474747;
+  --border: rgba(255, 255, 255, 0.10);
+  --accent: #338ced;
+  --series-sme: #338ced;
+  --series-ort: #e76624;
+  --series-max: #00a888;
+  --code-bg: #232323;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--page); color: var(--text-primary);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+.slide { display: none; position: absolute; inset: 0; padding: 4vh 6vw 6vh;
+  overflow: auto; background: var(--surface-1); }
+.slide.active { display: block; }
+h1 { font-size: 2.6rem; margin: 0 0 0.6em; }
+h2 { font-size: 1.9rem; margin: 0 0 0.7em; }
+p, li { font-size: 1.15rem; line-height: 1.5; }
+li { margin: 0.25em 0; }
+.subtle { color: var(--text-secondary); }
+code, pre { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+code { background: var(--code-bg); padding: 0.05em 0.3em; border-radius: 4px; font-size: 0.95em; }
+pre { background: var(--code-bg); padding: 1em 1.2em; border-radius: 8px; font-size: 0.95rem;
+  line-height: 1.45; overflow-x: auto; }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 3vw; align-items: start; }
+.cols > *, .cols3 > * { min-width: 0; }
+.cols3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2vw; }
+table { border-collapse: collapse; font-size: 1rem; font-variant-numeric: tabular-nums; }
+th, td { padding: 0.35em 0.8em; border-bottom: 1px solid var(--grid); text-align: right; }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--text-secondary); font-weight: 600; }
+.hero { font-size: 3.4rem; font-weight: 700; margin: 0.1em 0; }
+.tiles { display: flex; gap: 3vw; margin: 1.2em 0; }
+.tile .label { color: var(--text-secondary); font-size: 1rem; }
+.tile .value { font-size: 2.6rem; font-weight: 700; }
+.tile .sub { color: var(--text-secondary); font-size: 0.95rem; }
+.footer { position: fixed; bottom: 1.2vh; right: 2vw; color: var(--text-secondary);
+  font-size: 0.9rem; z-index: 10; }
+.stack { display: flex; gap: 0.6em; align-items: center; flex-wrap: wrap; font-size: 1.1rem; }
+.stack span { border: 1px solid var(--border); border-radius: 8px; padding: 0.5em 0.9em; }
+.stack b { color: var(--text-secondary); font-weight: 400; }
+/* Charts */
+figure.chart { margin: 0; position: relative; }
+figure.chart figcaption { font-weight: 600; margin-bottom: 0.3em; font-size: 1.05rem; }
+.legend { display: flex; gap: 1.2em; color: var(--text-secondary); font-size: 0.95rem; margin-bottom: 0.3em; }
+.legend i, .tooltip i { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+  margin-right: 6px; vertical-align: middle; }
+svg { width: 100%; height: auto; display: block; }
+svg .grid { stroke: var(--grid); stroke-width: 1; }
+svg .axis { stroke: var(--axis); stroke-width: 1; }
+svg .tick { fill: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+svg .axis-title { fill: var(--text-secondary); font-size: 12px; }
+svg .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+svg .dot { stroke: var(--surface-1); stroke-width: 2; }
+svg .end-label { fill: var(--text-primary); font-size: 12px; }
+svg .crosshair { stroke: var(--axis); stroke-width: 1; stroke-dasharray: 3 3; }
+.tooltip { display: none; position: absolute; pointer-events: none; background: var(--surface-1);
+  border: 1px solid var(--border); border-radius: 8px; padding: 0.5em 0.7em; font-size: 0.9rem;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.12); min-width: 11em; z-index: 5; }
+.tooltip .tip-title { font-weight: 600; margin-bottom: 0.3em; }
+.tooltip div div { display: flex; align-items: center; gap: 0.3em; }
+.tooltip b { margin-left: auto; padding-left: 1em; font-variant-numeric: tabular-nums; }
+details { margin-top: 0.4em; color: var(--text-secondary); font-size: 0.9rem; }
+details table { margin-top: 0.4em; font-size: 0.85rem; color: var(--text-primary); }
+.result { margin-top: 0.8em; font-size: 1.05rem; color: var(--text-primary); max-width: 70em; }
+/* Code colors: GitHub light / dark */
+.hl-kw { color: light-dark(#cf222e, #ff7b72); }
+.hl-fn { color: light-dark(#8250df, #d2a8ff); }
+.hl-call { color: light-dark(#6639ba, #d2a8ff); }
+.hl-type { color: light-dark(#953800, #ffa657); }
+.hl-string { color: light-dark(#0a3069, #a5d6ff); }
+.hl-number { color: light-dark(#0550ae, #79c0ff); }
+.hl-deco { color: light-dark(#0550ae, #79c0ff); }
+.hl-var { color: light-dark(#0550ae, #79c0ff); }
+.hl-comment { color: light-dark(#6e7781, #8b949e); font-style: italic; }
+.flow { font-size: 1.05rem; margin: 0 0 1em; }
+.flow span { color: var(--text-secondary); padding: 0 0.3em; }
+.code-pair pre { font-size: 0.8rem; }
+.clusters { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.8em; margin-bottom: 1em; }
+.cluster { border: 1px solid var(--border); border-radius: 8px; padding: 0.5em 0.6em; background: var(--surface-1); }
+.cl-name { font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.3em; }
+.cores { display: grid; grid-template-columns: repeat(6, 1fr); gap: 3px; }
+.core { font-size: 0.7rem; text-align: center; border: 1px solid var(--border); border-radius: 3px;
+  color: var(--text-secondary); padding: 1px 0; font-variant-numeric: tabular-nums; }
+.core.pinned { border-color: var(--accent); color: var(--text-primary); font-weight: 600; }
+.sme-unit { margin-top: 0.4em; text-align: center; font-size: 0.8rem; font-weight: 600; border-radius: 4px;
+  padding: 0.15em 0; background: var(--accent); color: #fff; }
+.cluster.slow .sme-unit { opacity: 0.55; }
+.share { margin-top: 0.3em; font-size: 0.85rem; text-align: center; }
+.code-pair pre, .slide pre + pre { margin-top: 0.6em; }
+.group { border: 1.5px solid var(--accent); border-radius: 12px; padding: 0.5em 0.7em 0.7em; }
+.group-title { font-size: 0.9rem; color: var(--accent); font-weight: 600; margin-bottom: 0.4em; }
+table.params { margin-top: 1em; font-size: 0.85rem; }
+table.params th { text-align: left; font-weight: 600; color: var(--text-secondary); padding-top: 0.7em; }
+table.params td, table.params th { text-align: left !important; vertical-align: top; }
+table.params td:first-child { white-space: nowrap; padding-right: 1em; }
+.hl-mark { display: inline-block; width: calc(100% + 2.4em); margin: 0 -1.2em; padding: 0 1.2em;
+  background: color-mix(in srgb, var(--accent) 16%, transparent); border-left: 3px solid var(--accent);
+  font-weight: 600; box-sizing: border-box; }
+table.facts { width: 100%; font-size: 1.05rem; }
+table.facts th, table.facts td { text-align: left !important; vertical-align: top; padding: 0.55em 0.8em; }
+table.facts td:first-child { font-weight: 600; white-space: nowrap; }
+li.callout { list-style: none; margin: 0.6em 0 0.6em -1.2em; padding: 0.6em 1em; border-left: 4px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; font-size: 1.1em; }
+.callout-box { margin-top: 0.7em; padding: 0.6em 1em; border-left: 4px solid var(--accent); border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent); font-size: 1.05rem; max-width: 70em; }
+</style>
+</head>
+<body>
+
+<section class="slide">
+  <h1>Ripple SME kernels as MAX custom ops</h1>
+  <p class="hero" style="font-size:2rem">Arm SME matmuls from Ripple C/C++, inside a MAX graph, on Snapdragon X2 Elite</p>
+  <p class="subtle">fp32 and int8 · correctness under QEMU, performance on hardware · against MAX's own CPU kernels and ONNX Runtime</p>
+  <p class="subtle" style="margin-top:3em">← → to navigate · <code>t</code> toggles light / dark</p>
+</section>
+
+<section class="slide">
+  <h2>The idea</h2>
+  <div class="stack">
+    <div class="group">
+      <div class="group-title">Ripple C++ kernel generates SME code</div>
+      <div class="stack">
+        <span>Ripple C++ kernel<br><b>SPMD vectorization, <code>-fenable-ripple</code></b></span> →
+        <span>Arm SME<br><b>outer products into ZA tiles</b></span>
+      </div>
+    </div> →
+    <span>MAX custom op<br><b>Mojo, <code>@extensibility.register</code></b></span> →
+    <span>MAX graph<br><b>MNIST MLP on the CPU</b></span>
+  </div>
+  <ul style="margin-top:1.5em">
+    <li>Kernels reused unchanged from <code>qualcomm/ripple-test-suite</code>:
+      <code>ripple_matmul_f32_f32p_f32p_sme_mopa</code> and <code>ripple_matmul_i8_i8p_i8p_sme_mopa</code></li>
+    <li>Plain C wrappers lay out operands for the kernels and pin threads; Mojo ops call them</li>
+    <li>Correctness first under <code>qemu-aarch64</code> on x86, then performance on real SME hardware</li>
+  </ul>
+</section>
+
+<section class="slide">
+  <h2>A Ripple kernel compiles to SME</h2>
+  <p class="flow">int8 matmul from <code>ripple-test-suite</code>, built with
+    <code>clang++ -fenable-ripple -march=armv9.2-a+sve2+sme -msve-streaming-vector-bits=512</code></p>
+  <div class="cols code-pair">
+    <div>
+<pre class="lang-cpp">// Ripple C++ (shortened): ripple_matmul_i8_i8p_i8p_sme_mopa.cpp
+__arm_new("za") __arm_locally_streaming
+void ripple_matmul_i8_i8p_i8p_sme_mopa(...) {
+  // Block shapes: a 32 x 32 tile, 128-lane int8 vectors
+  ripple_block_t TileShape = ripple_set_block_shape(0, 32, 32);
+  size_t v8  = ripple_id(ripple_set_block_shape(0, 128), 0);
+  size_t v32 = ripple_id(ripple_set_block_shape(0, 32), 0);
+  for (size_t m = 0; m &lt; M; m += 32)
+    for (size_t n = 0; n &lt; N; n += 32) {
+      zeroAccumulator_i32(TileShape);             // ①
+      addHorizToAccumulator_i32(bias[v32]);       // ②
+      for (size_t k = 0; k &lt; K; k += 4) {         // ③
+        int8_t a = LHS[lhs + v8], b = RHS[rhs + v8];
+        outerProductAccumulate_i8(a, b);
+      }
+      for (size_t row = 0; row &lt; 32; ++row) {     // ④
+        int32_t acc = getAccumHorizSlice_i32(TileShape, row);
+        acc = roundeven(float(acc) * scale[v32] + zp);
+        DST[(m + row) * ldo + n + v32] = clamp(acc, lo, hi);
+      }
+    }
+}</pre>
+      <p class="subtle">Written as scalar code over lanes: <code>ripple_id</code> is the lane index in a block.
+        <code>ripple_sme_veclib.h</code> provides the accumulator calls on ZA.</p>
+    </div>
+    <div>
+<pre class="lang-asm">// Generated code (llvm-objdump, shortened)
+smstart za ; smstart sm              // enter streaming mode
+// ① ② zero ZA, add the bias to the 4 tiles
+zero    {za}
+addha   za0.s, p0/m, p0/m, z3.s
+addha   za1.s, p0/m, p0/m, z4.s     // ... za2, za3
+// ③ k loop: 4 vector loads (2 LHS, 2 RHS), 4 outer products
+ldr     z4, [x7]
+ldr     z3, [x7, #0x1, mul vl]
+ld1b    {z5.b}, p0/z, [x9, x14]
+ldr     z6, [x19, #0x1, mul vl]
+smopa   za0.s, p0/m, p0/m, z4.b, z5.b
+smopa   za1.s, p0/m, p0/m, z4.b, z6.b
+smopa   za2.s, p0/m, p0/m, z3.b, z5.b
+smopa   za3.s, p0/m, p0/m, z3.b, z6.b
+b.lo    k_loop
+// ④ per row: read ZA, requantize, store int8
+mov     z6.b, p0/m, za0h.b[w12, 0]
+scvtf   z6.s, p1/m, z6.s
+fmad    z6.s, p1/m, z3.s, z2.s       // acc * scale + zp
+frintn  z6.s, p1/m, z6.s             // round to even
+fcvtzs  z6.s, p1/m, z6.s
+sclamp  z6.s, z1.s, z0.s
+uzp1 ... ; splice ...                // narrow to int8
+st1b    {z5.b}, p4, [x19]            // masked store
+smstop  sm ; smstop za</pre>
+      <p class="subtle">One 32 × 32 int32 block = ZA tiles 0–3 (16 × 16 each at VL 512). Each <code>smopa</code>
+        does 16 × 16 × 4 int8 multiply-adds.</p>
+    </div>
+  </div>
+</section>
+
+<section class="slide">
+  <h2>Calling C from a MAX custom op</h2>
+  <div class="cols">
+    <div>
+      <ul>
+        <li><b>Shared library</b>, loaded at run time with <code>OwnedDLHandle</code>: works with the MAX nightly. Used everywhere here.</li>
+        <li><b>Embedded LLVM bitcode</b> through <code>@extern</code>: the graph compiler didn't link a package's bitcode into CPU kernels.
+          Reported as <a href="https://github.com/modular/modular/issues/8020">modular/modular#8020</a>, with a fix.</li>
+        <li>The C wrapper checks the 512-bit streaming vector length the kernels assume, and the op raises otherwise.</li>
+      </ul>
+      <ul class="params">
+        <li><code>execute[...]</code>: <b>compile-time constants</b>, set by the graph's <code>parameters={...}</code>;
+          MAX compiles one version of the op per set of values</li>
+        <li><code>execute(...)</code>: <b>run-time arguments</b>, the tensors and the device context, passed on every call</li>
+      </ul>
+    </div>
+<div>
+<pre class="lang-mojo" data-mark="15-16">@extensibility.register("ripple_sme_i8_matmul_pinned")
+struct RippleSmeI8MatmulPinned:
+    @staticmethod
+    def execute[clamp_min: Int, clamp_max: Int,
+                zero_point: Int, share0: Float32](
+        output: Some[Output &amp; Tensor],
+        lhs_packed: Some[Input &amp; Tensor],
+        rhs_packed: Some[Input &amp; Tensor],
+        ctx: DeviceContext,
+    ) raises:
+        var lib = OwnedDLHandle(path=getenv("RIPPLE_SME_SO"))
+        var kernel = lib.borrow().get_function[
+            I8MatmulOnClusterFn
+        ]("ripple_sme_i8_matmul_on_cluster")
+        # one task per SME cluster (clusters = 3 here), pinned to it
+        sync_parallelize(task, clusters)</pre>
+<p class="subtle">Mojo, from <code>kernels/sme_ops.mojo</code> (shortened). <b>Highlighted: the parallelism.</b> <code>sync_parallelize</code> runs <code>task</code> on MAX's CPU thread pool, once per SME cluster: 3 tasks for 3 SME units.</p>
+</div>
+  </div>
+</section>
+
+<section class="slide">
+  <h2>Weights in the kernel's layout, packed once</h2>
+  <ul>
+    <li><b>MAX doesn't let a custom op ask for a data layout.</b> Its weight layout transforms are graph rewrites
+      for its own ops (<code>mo.matmul</code> gets <code>KNkni</code>); <code>@extensibility.register</code> takes
+      only a name and a device, and <code>TensorType</code> has no layout.</li>
+    <li><b>Workaround, at compile time:</b> embed the weights in the model as constants and pack them with our own
+      custom op. MAX's constant folder runs the pack op while compiling and stores the packed weights:
+      one call per layer when compiling, none when running.</li>
+  </ul>
+<pre class="lang-python">w = ops.constant(weights, DType.float32, cpu)
+packed = ops.custom("ripple_sme_pack_rhs", values=[w, b], ...)   # folded at compile time
+y = ops.custom("ripple_sme_linear_packed_pinned", values=[x, packed], ...)</pre>
+  <p class="subtle">Cost: new weights need a recompile, which doesn't suit large models.</p>
+</section>
+
+<section class="slide">
+  <h2>The machine: one SME unit per cluster</h2>
+  <div class="cols">
+    <div>
+      <ul>
+        <li><b>Snapdragon X2 Elite</b> (Glymur), compute reference design board; Debian 13, kernel 7.2.0-rc3</li>
+        <li>18 cores in 3 clusters of 6: cores 0–5 up to 3.4 GHz, 6–17 up to 4.0 GHz</li>
+        <li>SME (no SME2), 512-bit streaming vectors; NEON with dot product and I8MM, SVE2</li>
+        <li>Kernel-only benchmark, fp32 256×256×512, threads pinned to cores:
+          threads in one cluster <b>share</b> one unit's throughput; clusters add up.
+          Matches public reporting: one SME-compatible Matrix Engine per cluster, on its own clock domain
+          (<a href="https://old.chipsandcheese.com/2025/11/19/qualcomms-snapdragon-x2-elite/">Chips and Cheese</a>)</li>
+        <li>So: one task per cluster, pinned, with a smaller share for the slower cluster (18%)</li>
+      </ul>
+    </div>
+    <table>
+      <thead><tr><th>Cores</th><th>Threads</th><th>GFLOP/s</th></tr></thead>
+      <tbody>
+        <tr><td>6</td><td>1</td><td>803–882</td></tr>
+        <tr><td>6, 7</td><td>2</td><td>940</td></tr>
+        <tr><td>6–11 (one cluster)</td><td>6</td><td>938</td></tr>
+        <tr><td>0 (slower cluster)</td><td>1</td><td>371</td></tr>
+        <tr><td>6, 12</td><td>2</td><td>1,707</td></tr>
+        <tr><td>0, 6, 12 (one per cluster)</td><td>3</td><td>2,095</td></tr>
+        <tr><td>0–17</td><td>18</td><td>2,255</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="slide">
+  <h2>SME on this CPU</h2>
+  <table class="facts">
+    <thead><tr><th>Property</th><th>This CPU</th><th>What it means for the kernels</th></tr></thead>
+    <tbody>
+      <tr><td>SME version</td><td>SME1: <code>sme smei8i32 smef16f32 smeb16f32 smef32f32</code>; no SME2</td><td>Outer products into ZA only, no multi-vector instructions</td></tr>
+      <tr><td>Streaming vector length</td><td>512 bits</td><td>ZA is 64 × 64 bytes; the kernels hard-code this length</td></tr>
+      <tr><td>FA64</td><td>No</td><td>Streaming mode allows only a subset of NEON/SVE: packing and requantization must use it</td></tr>
+      <tr><td>fp32</td><td><code>FMOPA</code>: 16 × 16 outer product, 4 tiles</td><td>One 32 × 32 output block = 2 × 2 tiles</td></tr>
+      <tr><td>int8</td><td><code>SMOPA</code>: 16 × 16 × 4 int8 → int32, 4 tiles</td><td>Same 32 × 32 block; k in groups of 4</td></tr>
+      <tr><td>SME units</td><td>3, one per 6-core cluster</td><td>Work split per cluster, not per core (next slide)</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="slide">
+  <h2>3 SME units, an 18-thread pool</h2>
+  <div class="cols">
+    <div>
+      <div class="clusters">
+      <div class="cluster slow">
+        <div class="cl-name">cluster 0 (3.4 GHz)</div>
+        <div class="cores"><span class="core">0</span><span class="core">1</span><span class="core">2</span><span class="core">3</span><span class="core">4</span><span class="core">5</span></div>
+        <div class="sme-unit">SME unit</div>
+        <div class="share">1 pinned task, 18%</div>
+      </div>
+      <div class="cluster">
+        <div class="cl-name">cluster 1 (4.0 GHz)</div>
+        <div class="cores"><span class="core">6</span><span class="core">7</span><span class="core">8</span><span class="core">9</span><span class="core">10</span><span class="core">11</span></div>
+        <div class="sme-unit">SME unit</div>
+        <div class="share">1 pinned task, 41%</div>
+      </div>
+      <div class="cluster">
+        <div class="cl-name">cluster 2 (4.0 GHz)</div>
+        <div class="cores"><span class="core">12</span><span class="core">13</span><span class="core">14</span><span class="core">15</span><span class="core">16</span><span class="core">17</span></div>
+        <div class="sme-unit">SME unit</div>
+        <div class="share">1 pinned task, 41%</div>
+      </div>
+      </div>
+      <ul>
+        <li><b>Problem:</b> MAX's pool may put 2 tasks in one cluster, and they queue on its single SME unit</li>
+        <li><b>Fix:</b> one task per cluster, each pinning its thread to the cluster for the call</li>
+        <li><b>Uneven split:</b> the kernel measures about 2.3× slower on cluster 0, so it gets <code>share0</code> = 18% of the rows</li>
+      </ul>
+      <p class="subtle">fp32 MLP, batch 10,000: 6.3 ms unpinned, 5.5 ms pinned, 9.8 ms with an even split.</p>
+    </div>
+    <div>
+<pre class="lang-mojo" data-mark="8-9">@extensibility.register("ripple_sme_i8_matmul_pinned")
+struct RippleSmeI8MatmulPinned:
+    def execute[..., share0: Float32](...) raises:
+        var clusters = num_clusters()        # 3, from sysfs
+        def task(c: Int) {...}:
+            var first, last = cluster_range(c, share0)
+            kernel(c, rows first..last)      # C pins to cluster c
+        # 3 tasks on MAX's thread pool
+        sync_parallelize(task, clusters)</pre>
+      <p class="subtle"><code>share0</code> is a compile-time parameter: the graph passes
+        <code>parameters={"share0": 0.18}</code>. Code simplified from <code>kernels/sme_ops.mojo</code>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="slide">
+  <h2>The C wrapper around the Ripple kernel</h2>
+  <p class="flow">Mojo custom op <span>→</span> <code>dlopen</code> + function pointer <span>→</span>
+    C++ wrapper (checks, pinning, packing) <span>→</span> Ripple kernel (SME, ZA tiles)</p>
+  <div class="cols code-pair">
+    <div>
+<pre class="lang-cpp">// c/sme_i8_wrapper.cpp: called by the MAX op, once per cluster
+extern "C" int ripple_sme_i8_matmul_on_cluster(
+    size_t cluster, int8_t *out, size_t ldo,
+    const int8_t *lhs_packed, const int8_t *rhs_packed,
+    size_t M, size_t N, size_t K,
+    int32_t clamp_min, int32_t clamp_max, int32_t zero_point) {
+  // The kernel hard-codes 512-bit streaming vectors
+  if (!__arm_has_sme() || svcntsb() != 64)
+    return 1;                    // the op raises
+  cpu_set_t saved;               // one SME unit per cluster:
+  if (!ripple_sme_pin_to_cluster(cluster, &amp;saved))
+    return 3;                    // run on its cores only
+  ripple_matmul_i8_i8p_i8p_sme_mopa(M, N, K, lhs_packed,
+      rhs_packed, out, ldo, 1, clamp_min, clamp_max, zero_point);
+  ripple_sme_restore_affinity(&amp;saved);
+  return 0;
+}</pre>
+      <p class="subtle">The wrapper also exports the packers: <code>ripple_sme_quant_pack_lhs</code> quantizes fp32
+        activations and writes 32-row panels with k grouped by 4 (a 32-bit word transpose); weights are packed
+        once, at graph compile time.</p>
+    </div>
+    <div>
+<pre class="lang-cpp">// ripple-test-suite: ripple_matmul_i8_i8p_i8p_sme_mopa.cpp
+__arm_new("za") __arm_locally_streaming
+void ripple_matmul_i8_i8p_i8p_sme_mopa(...) {
+  // 32 x 32 int32 block = 2 x 2 ZA tiles at VL 512
+  ripple_block_t TileShape = ripple_set_block_shape(0, 32, 32);
+  size_t v8 = ripple_id(ripple_set_block_shape(0, 128), 0);   // lane ids
+  size_t v32 = ripple_id(ripple_set_block_shape(0, 32), 0);
+  for (size_t m = 0; m &lt; M; m += 32)
+    for (size_t n = 0; n &lt; N; n += 32) {
+      zeroAccumulator_i32(TileShape);
+      addHorizToAccumulator_i32(bias[n + v32]);
+      for (size_t k = 0; k &lt; K; k += 4)   // SMOPA
+        outerProductAccumulate_i8(LHS[lhs + v8], RHS[rhs + v8]);
+      for (size_t row = 0; row &lt; 32; ++row) {  // requantize
+        int32_t acc = getAccumHorizSlice_i32(TileShape, row);
+        acc = roundeven(float(acc) * scale[n + v32] + zp);
+        DST[(m + row) * ldo + n + v32] = clamp(acc, lo, hi);
+      }
+    }
+}</pre>
+      <p class="subtle">Shortened. Ripple block shapes describe the 2-D tile; <code>ripple_sme_veclib.h</code>
+        maps the accumulator calls to ZA instructions. Built with <code>clang++ -fenable-ripple
+        -march=armv9.2-a+sve2+sme -msve-streaming-vector-bits=512</code> into <code>libripple_sme.so</code>
+        with the wrappers.</p>
+    </div>
+  </div>
+</section>
+
+<section class="slide">
+  <h2>int8 on SME: same accuracy, 3× the SME fp32 kernel</h2>
+  <div class="tiles">
+    <div class="tile"><div class="label">MNIST test accuracy, int8</div><div class="value">96.77%</div><div class="sub">fp32: 96.78%, post-training quantization</div></div>
+    <div class="tile"><div class="label">int8 kernel, 784→256 layer</div><div class="value">3.7 TOPS</div><div class="sub">batch 10,000, 3 SME units</div></div>
+    <div class="tile"><div class="label">SME int8 kernel time, whole MLP</div><div class="value">1.41 ms</div><div class="sub">SME fp32 kernel: 4.39 ms, batch 10,000</div></div>
+  </div>
+  <ul>
+    <li>SMOPA: 4 k values per step, 4× the multiply-adds of fp32 FMOPA; int32 accumulators, requantized to int8 in the kernel</li>
+    <li>Per-column weight scales, per-layer activation scale and zero point; ReLU is the clamp at the zero point</li>
+    <li>Graph output matches a numpy model of the kernel to one rounding step</li>
+  </ul>
+</section>
+
+<section class="slide">
+  <h2>MAX on this board: CPU ID and a workaround</h2>
+  <ul>
+    <li>The CPU reports part <code>0x002</code>, which LLVM doesn't know yet</li>
+    <li class="callout"><b>Without the workaround, MAX compiles for a generic AArch64 CPU</b> (<code>generic</code>):
+      no I8MM, no dot product, so its int8 matmul is slow</li>
+    <li><b>Workaround:</b> an <code>LD_PRELOAD</code> shim that reports a known part (<code>0x001</code>, <code>oryon-1</code>)</li>
+  </ul>
+<pre class="lang-sh">LD_PRELOAD=$PWD/build/cpuinfo_shim.so FAKE_CPUINFO=$PWD/build/cpuinfo_oryon1 python ...</pre>
+</section>
+
+<section class="slide">
+  <h2>Fair int8 baselines</h2>
+  <div class="cols">
+    <div>
+      <ul>
+        <li><b>MAX int8:</b> MAX's graph matmul can't output int32 from int8, so a custom op calls MAX's own <code>matmul</code> (I8MM kernel) with the same quantization</li>
+        <li><b>MAX with the shim</b> (previous slide), so its int8 matmul uses I8MM</li>
+        <li><b>ONNX Runtime 1.32:</b> the same quantized model, fused into int8 <code>QGemm</code> on all 18 cores (NEON dot product, I8MM)</li>
+      </ul>
+      <p class="result">SME matches ONNX Runtime at batch 4096 and pulls ahead past it: 1.2× at 10k, 2× at 100k. Below 1024 the per-op cost dominates. ONNX Runtime times are the best of 3–5 runs; they jump between levels from run to run.</p>
+    </div>
+    <div id="chart-mnist"></div>
+  </div>
+</section>
+
+<section class="slide">
+  <h2>Bigger matrices: fp32</h2>
+  <p class="subtle">One layer, out[M, N] = x[M, K] @ w[K, N], K = N, constant weights. SME: 12 tasks, packing per call.</p>
+  <div class="cols3" id="charts-f32"></div>
+  <p class="result">SME is ahead at every size: 1.4–1.9× over MAX and 1.1–1.7× over ONNX Runtime, at about 1.6–1.8 TFLOP/s once K = N ≥ 1024.</p>
+</section>
+
+<section class="slide">
+  <h2>Bigger matrices: int8</h2>
+  <p class="subtle">Same layers in int8 with the same scales; output int8. MAX with the CPU-ID shim (I8MM on).</p>
+  <div class="cols3" id="charts-i8"></div>
+  <p class="result">SME int8 peaks at 7.1 TOP/s. From K = N = 1024 up it is 1.3–2.5× ahead of ONNX Runtime; at K = N = 256 ONNX Runtime wins until M = 16384.</p>
+  <p class="callout-box"><b>At K = N = 4096, SME slows down and MAX's I8MM catches up: the packed weights no longer fit in cache.</b>
+    At M = 16384, SME holds 6.3–7.6 TOP/s with up to 8 MB of weights and drops to 5.6 TOP/s at 16 MB.
+    <b>We think we are missing cache tiling around the kernel,</b> which MAX's matmul has.</p>
+</section>
+
+<section class="slide">
+  <h2>Takeaways</h2>
+  <ul>
+    <li>Ripple SME kernels drop into MAX graphs as custom ops; constant folding gives them their weight layout for free.</li>
+    <li>Three shared SME units only pay off when the matrices are big enough; small batches are dominated by per-op cost
+      (library load, thread pinning, pool wait).</li>
+    <li>The lead holds as matrices grow: up to 16384 × 4096 × 4096, SME is 1.1–1.9× faster in fp32 and 1.3–2.5× faster in int8 (K = N ≥ 1024) than the 18-core NEON baselines. Exceptions: small K = N in int8, and MAX's I8MM at the largest layer.</li>
+    <li>Next: cut the per-call cost (bitcode path, fewer ops), SME and NEON together, kernel tuning on large shapes,
+      recheck the CPU ID on final silicon.</li>
+  </ul>
+  <p class="subtle">Code, findings and reproduction steps:
+    <a href="https://github.com/Syllo/modular/tree/ripple-sme-examples/max/examples/ripple_custom_op/sme">github.com/Syllo/modular · ripple-sme-examples</a></p>
+</section>
+
+<div class="footer"><span id="counter"></span></div>
+
+<script src="data.js"></script>
+<script type="module" src="highlight.js"></script>
+<script type="module">
+import { lineChart } from "./charts.js";
+
+const C = { sme: "var(--series-sme)", ort: "var(--series-ort)", max: "var(--series-max)" };
+
+// MNIST MLP, int8, images per second by batch size.
+const mnist = window.MNIST_I8;
+lineChart(document.getElementById("chart-mnist"), {
+  width: 560, height: 400,
+  title: "MNIST MLP in int8: images per second",
+  xLabel: "batch size", yLabel: "million images / s", unit: "M/s",
+  xs: mnist.batches, xLog: true, xFormat: (b) => b >= 1000 ? `${Math.round(b / 1000)}k` : String(b),
+  series: [
+    { name: "SME", color: C.sme, values: mnist.sme.map((ms, i) => mnist.batches[i] / ms / 1e3) },
+    { name: "ONNX Runtime", color: C.ort, values: mnist.ort.map((ms, i) => mnist.batches[i] / ms / 1e3) },
+    { name: "MAX", color: C.max, values: mnist.max.map((ms, i) => mnist.batches[i] / ms / 1e3) },
+  ],
+});
+
+// Sweep: one chart per M, x = K = N.
+function sweepCharts(id, variants, unitLabel) {
+  const rows = window.SWEEP;
+  const ms = [...new Set(rows.map((r) => r.m))].sort((a, b) => a - b);
+  const ks = [...new Set(rows.map((r) => r.k))].sort((a, b) => a - b);
+  for (const m of ms) {
+    lineChart(document.getElementById(id), {
+      title: `M = ${m.toLocaleString("en-US")}`,
+      xLabel: "K = N", yLabel: unitLabel, unit: unitLabel.split(" ")[0],
+      xs: ks, xLog: true, width: 380, height: 340,
+      series: variants.map(([name, variant, color]) => ({
+        name, color,
+        values: ks.map((k) => rows.find((r) => r.m === m && r.k === k && r.variant === variant)?.gops ?? null),
+      })),
+    });
+  }
+}
+sweepCharts("charts-f32", [["SME", "sme_f32_mt", C.sme], ["ONNX Runtime", "ort_f32", C.ort], ["MAX", "max_f32", C.max]], "GFLOP/s");
+sweepCharts("charts-i8", [["SME", "sme_i8", C.sme], ["ONNX Runtime", "ort_i8", C.ort], ["MAX", "max_i8", C.max]], "GOP/s");
+
+// Navigation.
+const slides = [...document.querySelectorAll(".slide")];
+let cur = Math.max(0, Math.min(slides.length - 1, parseInt(location.hash.slice(1) || "1") - 1));
+function show(i) {
+  cur = Math.max(0, Math.min(slides.length - 1, i));
+  slides.forEach((s, j) => s.classList.toggle("active", j === cur));
+  document.getElementById("counter").textContent = `${cur + 1} / ${slides.length}`;
+  history.replaceState(null, "", `#${cur + 1}`);
+}
+document.addEventListener("keydown", (e) => {
+  if (["ArrowRight", "PageDown", " "].includes(e.key)) { e.preventDefault(); show(cur + 1); }
+  if (["ArrowLeft", "PageUp"].includes(e.key)) { e.preventDefault(); show(cur - 1); }
+  if (e.key === "t") {
+    const dark = getComputedStyle(document.documentElement).colorScheme === "dark";
+    document.documentElement.dataset.theme = dark ? "light" : "dark";
+  }
+});
+show(cur);
+</script>
+</body>
+</html>

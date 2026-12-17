@@ -38,6 +38,7 @@ Python around the Ripple kernels (layout transforms, pinning, graphs).
 | `c/pack_bench.c`            | Activation packing benchmark, checks scalar/Ripple agreement                         |
 | `target_info.py`            | Prints MAX's actual compile target and I8MM/dot-product support                      |
 | `FINDINGS.md`               | Findings, measurements, and how to reproduce them                                    |
+| `slides/`                   | HTML slides summarizing the findings                                                 |
 | `setup_qemu_env.sh`         | Creates an aarch64 venv with the MAX nightly                                         |
 | `run_qemu.sh`               | Runs the venv's Python under QEMU with SME VL = 512 bits                             |
 
