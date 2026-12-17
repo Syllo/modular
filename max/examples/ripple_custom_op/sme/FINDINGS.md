@@ -15,7 +15,8 @@ number comes from our own runs; see [Reproduce](#reproduce).
   graph constants and packing them with a separate custom op works instead:
   the graph compiler's constant folder runs the pack op once at compile time.
 - The test CPU has 18 cores in 3 clusters, and **one SME unit per cluster**,
-  shared by the cluster's cores. One thread nearly saturates a unit.
+  shared by the cluster's cores, as reported publicly and confirmed by our
+  benchmarks. One thread nearly saturates a unit.
 - With weights packed once and work split over MAX's thread pool, the SME
   layers beat MAX's own CPU matmul by 4x to 10x at batch sizes 16 to 1024,
   and by 1.25x at 10,000. MAX stays faster at batch 1.
@@ -138,11 +139,17 @@ longer, and it doesn't suit large models.
 | 0-17          |      18 |          2255 |               |
 
 - Threads in one cluster share a fixed throughput: each cluster has one SME
-  unit.
+  unit. This matches
+  [Chips and Cheese's coverage of Qualcomm's briefing](https://old.chipsandcheese.com/2025/11/19/qualcomms-snapdragon-x2-elite/),
+  which reports one SME-compatible Matrix Engine in each of the 3 clusters, the
+  Performance cluster included.
 - Units in different clusters add up; one thread per cluster reaches about
   2.1 TFLOP/s, nearly all of what 18 threads get.
-- Cluster 0's unit is about 2.3x slower than the others, more than its 15%
-  lower clock.
+- The kernel runs about 2.3x slower on cluster 0 than on the others. The
+  same article says the Matrix Engine has its own clock domain, separate
+  from the cores, so the cores' 15% lower maximum clock doesn't bound the
+  gap. These measurements don't tell whether cluster 0's unit runs at a
+  lower clock or does less work per cycle.
 
 ### 5. Performance in a MAX graph
 
